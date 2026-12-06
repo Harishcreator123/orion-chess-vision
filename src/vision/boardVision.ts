@@ -5,6 +5,12 @@ export interface Point2D {
   y: number; // normalized [0..1] in source frame
 }
 
+export interface ImageDataLike {
+  width: number;
+  height: number;
+  data: ArrayLike<number>;
+}
+
 // [topLeft, topRight, bottomRight, bottomLeft] in viewer orientation (Opponent top, User bottom)
 export type BoardCorners = [Point2D, Point2D, Point2D, Point2D];
 
@@ -139,9 +145,11 @@ export function warpFrameToBoardGray(
   srcW: number,
   srcH: number,
   homography: Float64Array,
-  mirrorX = false,
+  _mirrorX = false,
   outSize = WARPED_BOARD_SIZE
 ): Uint8Array {
+  // Mirroring is already resolved when mapping corners in computeBoardToSourceHomography
+  void _mirrorX;
   const out = new Uint8Array(outSize * outSize);
   const [h0, h1, h2, h3, h4, h5, h6, h7] = homography;
   const maxX = srcW - 1;
@@ -156,9 +164,8 @@ export function warpFrameToBoardGray(
     for (let x = 0; x < outSize; x++) {
       const denom = h6 * x + h7 * y + 1;
       if (Math.abs(denom) < 1e-6) continue;
-      let sx = (h0 * x + h1 * y + h2) / denom;
+      const sx = (h0 * x + h1 * y + h2) / denom;
       const sy = (h3 * x + h4 * y + h5) / denom;
-      if (mirrorX) sx = maxX - sx;
 
       if (sx < 0 || sx >= maxX || sy < 0 || sy >= maxY) {
         const cx = Math.min(maxX, Math.max(0, Math.round(sx)));
@@ -633,4 +640,828 @@ export class TemporalMoveDetector {
       changedCount: match.changedCount,
     };
   }
+}
+
+interface SaddlePeak {
+  x: number;
+  y: number;
+  parity: 1 | -1;
+  score: number;
+}
+
+interface CandidateEval {
+  corners: BoardCorners;
+  score: number;
+  contrast: number;
+  pairRatio: number;
+}
+
+function clamp01(v: number, min = 0.01, max = 0.99): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function solveHomographyLeastSquares(
+  srcPts: Array<[number, number]>,
+  dstPts: Array<[number, number]>
+): Float64Array | null {
+  if (srcPts.length < 4 || srcPts.length !== dstPts.length) return null;
+
+  if (srcPts.length === 4) {
+    const A: number[][] = [];
+    const b: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const [x, y] = srcPts[i];
+      const [u, v] = dstPts[i];
+      A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+      b.push(u);
+      A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+      b.push(v);
+    }
+    const h = solveLinear8(A, b);
+    if (!h) return null;
+    return new Float64Array([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]);
+  }
+
+  const ATA: number[][] = Array.from({ length: 8 }, () => new Array<number>(8).fill(0));
+  const ATb: number[] = new Array<number>(8).fill(0);
+
+  const addRow = (row: number[], rhs: number) => {
+    for (let r = 0; r < 8; r++) {
+      const rr = row[r];
+      if (rr === 0) continue;
+      ATb[r] += rr * rhs;
+      for (let c = r; c < 8; c++) {
+        ATA[r][c] += rr * row[c];
+      }
+    }
+  };
+
+  for (let i = 0; i < srcPts.length; i++) {
+    const [x, y] = srcPts[i];
+    const [u, v] = dstPts[i];
+    addRow([x, y, 1, 0, 0, 0, -u * x, -u * y], u);
+    addRow([0, 0, 0, x, y, 1, -v * x, -v * y], v);
+  }
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < r; c++) {
+      ATA[r][c] = ATA[c][r];
+    }
+  }
+
+  const h = solveLinear8(ATA, ATb);
+  if (!h) return null;
+  return new Float64Array([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]);
+}
+
+function projectPoint(H: Float64Array, x: number, y: number): Point2D | null {
+  const denom = H[6] * x + H[7] * y + 1;
+  if (Math.abs(denom) < 1e-6) return null;
+  return {
+    x: (H[0] * x + H[1] * y + H[2]) / denom,
+    y: (H[3] * x + H[4] * y + H[5]) / denom,
+  };
+}
+
+function downsampleRgbaToGray(
+  imageData: ImageDataLike,
+  maxDim = 320
+): { gray: Float32Array; w: number; h: number } {
+  const srcW = imageData.width;
+  const srcH = imageData.height;
+  const data = imageData.data;
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const w = Math.max(32, Math.round(srcW * scale));
+  const h = Math.max(32, Math.round(srcH * scale));
+  const gray = new Float32Array(w * h);
+
+  const rx = srcW / w;
+  const ry = srcH / h;
+
+  for (let y = 0; y < h; y++) {
+    const sy0 = Math.min(srcH - 1, Math.floor(y * ry));
+    const sy1 = Math.min(srcH - 1, Math.max(sy0, Math.floor((y + 1) * ry) - 1));
+    for (let x = 0; x < w; x++) {
+      const sx0 = Math.min(srcW - 1, Math.floor(x * rx));
+      const sx1 = Math.min(srcW - 1, Math.max(sx0, Math.floor((x + 1) * rx) - 1));
+      let sum = 0;
+      let cnt = 0;
+      for (let sy = sy0; sy <= sy1; sy++) {
+        for (let sx = sx0; sx <= sx1; sx++) {
+          const idx = (sy * srcW + sx) * 4;
+          sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          cnt++;
+        }
+      }
+      gray[y * w + x] = cnt > 0 ? sum / cnt : 0;
+    }
+  }
+
+  return { gray, w, h };
+}
+
+function buildIntegralImage(gray: Float32Array, w: number, h: number): Float64Array {
+  const stride = w + 1;
+  const integral = new Float64Array(stride * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = y * w;
+    const intOff = (y + 1) * stride;
+    const prevOff = y * stride;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[rowOff + x];
+      integral[intOff + x + 1] = integral[prevOff + x + 1] + rowSum;
+    }
+  }
+  return integral;
+}
+
+function queryBoxMean(
+  integral: Float64Array,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  r: number
+): number {
+  const x0 = Math.max(0, cx - r);
+  const y0 = Math.max(0, cy - r);
+  const x1 = Math.min(w - 1, cx + r);
+  const y1 = Math.min(h - 1, cy + r);
+  const stride = w + 1;
+  const sum =
+    integral[(y1 + 1) * stride + (x1 + 1)] -
+    integral[y0 * stride + (x1 + 1)] -
+    integral[(y1 + 1) * stride + x0] +
+    integral[y0 * stride + x0];
+  const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+  return area > 0 ? sum / area : 0;
+}
+
+function sampleGrayBilinear(
+  gray: Float32Array,
+  w: number,
+  h: number,
+  px: number,
+  py: number
+): number {
+  const cx = Math.min(w - 1, Math.max(0, px));
+  const cy = Math.min(h - 1, Math.max(0, py));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(w - 1, x0 + 1);
+  const y1 = Math.min(h - 1, y0 + 1);
+  const fx = cx - x0;
+  const fy = cy - y0;
+  const g00 = gray[y0 * w + x0];
+  const g10 = gray[y0 * w + x1];
+  const g01 = gray[y1 * w + x0];
+  const g11 = gray[y1 * w + x1];
+  return (
+    g00 * (1 - fx) * (1 - fy) +
+    g10 * fx * (1 - fy) +
+    g01 * (1 - fx) * fy +
+    g11 * fx * fy
+  );
+}
+
+function isValidConvexQuad(corners: BoardCorners): boolean {
+  for (const pt of corners) {
+    if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return false;
+    if (pt.x < -0.06 || pt.x > 1.06 || pt.y < -0.06 || pt.y > 1.06) return false;
+  }
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const c = corners[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (cross <= 1e-4) return false;
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  const area = Math.abs(area2) * 0.5;
+  return area >= 0.025;
+}
+
+function evaluateBoardCandidate(
+  gray: Float32Array,
+  w: number,
+  h: number,
+  corners: BoardCorners
+): CandidateEval | null {
+  if (!isValidConvexQuad(corners)) return null;
+
+  const H = solveHomographyLeastSquares(
+    [
+      [0, 0],
+      [8, 0],
+      [8, 8],
+      [0, 8],
+    ],
+    corners.map((p) => [p.x * w, p.y * h])
+  );
+  if (!H) return null;
+
+  const sampleBoard = (bx: number, by: number): number => {
+    const pt = projectPoint(H, bx, by);
+    if (!pt) return 0;
+    return sampleGrayBilinear(gray, w, h, pt.x, pt.y);
+  };
+
+  // Sample 4 corner-interior points per square and average the middle two to resist pieces
+  const tiles = new Float32Array(64);
+  let evenSum = 0;
+  let oddSum = 0;
+  const subBuf = [0, 0, 0, 0];
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      subBuf[0] = sampleBoard(c + 0.22, r + 0.22);
+      subBuf[1] = sampleBoard(c + 0.78, r + 0.22);
+      subBuf[2] = sampleBoard(c + 0.22, r + 0.78);
+      subBuf[3] = sampleBoard(c + 0.78, r + 0.78);
+      subBuf.sort((a, b) => a - b);
+      const val = (subBuf[1] + subBuf[2]) * 0.5;
+      tiles[r * 8 + c] = val;
+      if ((r + c) % 2 === 0) {
+        evenSum += val;
+      } else {
+        oddSum += val;
+      }
+    }
+  }
+
+  const contrast = evenSum / 32 - oddSum / 32;
+  if (contrast < 8) return null;
+
+  let goodPairs = 0;
+  let outerRingGood = 0;
+  let outerRingTotal = 0;
+
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const sign = (r + c) % 2 === 0 ? 1 : -1;
+      const cur = tiles[r * 8 + c];
+      const onOuterRing = r === 0 || r === 7 || c === 0 || c === 7;
+      if (c < 7) {
+        const diff = (cur - tiles[r * 8 + c + 1]) * sign;
+        if (diff > 3.5) {
+          goodPairs++;
+          if (onOuterRing) outerRingGood++;
+        }
+        if (onOuterRing) outerRingTotal++;
+      }
+      if (r < 7) {
+        const diff = (cur - tiles[(r + 1) * 8 + c]) * sign;
+        if (diff > 3.5) {
+          goodPairs++;
+          if (onOuterRing) outerRingGood++;
+        }
+        if (onOuterRing) outerRingTotal++;
+      }
+    }
+  }
+
+  const pairRatio = goodPairs / 112;
+  const outerRatio = outerRingTotal > 0 ? outerRingGood / outerRingTotal : 0;
+  if (pairRatio < 0.52 || outerRatio < 0.48) return null;
+
+  // Sharpness of alignment along all 7 interior horizontal and 7 interior vertical boundaries
+  let edgeSum = 0;
+  let edgeCount = 0;
+  for (let r = 1; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const sign = (r - 1 + c) % 2 === 0 ? 1 : -1;
+      const above = sampleBoard(c + 0.5, r - 0.13);
+      const below = sampleBoard(c + 0.5, r + 0.13);
+      const signedDiff = Math.max(-25, Math.min(70, (above - below) * sign));
+      edgeSum += signedDiff;
+      edgeCount++;
+    }
+  }
+  for (let c = 1; c < 8; c++) {
+    for (let r = 0; r < 8; r++) {
+      const sign = (r + c - 1) % 2 === 0 ? 1 : -1;
+      const left = sampleBoard(c - 0.13, r + 0.5);
+      const right = sampleBoard(c + 0.13, r + 0.5);
+      const signedDiff = Math.max(-25, Math.min(70, (left - right) * sign));
+      edgeSum += signedDiff;
+      edgeCount++;
+    }
+  }
+  const meanEdge = edgeCount > 0 ? edgeSum / edgeCount : 0;
+
+  // Penalize if alternating checkerboard extends immediately outside the quad (prevents 6x6 sub-crop)
+  let exteriorAlternations = 0;
+  const checkExteriorStrip = (coords: Array<[number, number, number]>) => {
+    for (let i = 0; i < coords.length - 1; i++) {
+      const [xA, yA, pA] = coords[i];
+      const [xB, yB] = coords[i + 1];
+      const diff = (sampleBoard(xA, yA) - sampleBoard(xB, yB)) * pA;
+      if (diff > 10) exteriorAlternations++;
+    }
+  };
+  checkExteriorStrip(
+    Array.from({ length: 8 }, (_, c) => [c + 0.5, -0.35, c % 2 === 0 ? -1 : 1])
+  );
+  checkExteriorStrip(
+    Array.from({ length: 8 }, (_, c) => [c + 0.5, 8.35, (7 + c) % 2 === 0 ? 1 : -1])
+  );
+  checkExteriorStrip(
+    Array.from({ length: 8 }, (_, r) => [-0.35, r + 0.5, r % 2 === 0 ? -1 : 1])
+  );
+  checkExteriorStrip(
+    Array.from({ length: 8 }, (_, r) => [8.35, r + 0.5, (7 + r) % 2 === 0 ? 1 : -1])
+  );
+
+  const exteriorPenalty = Math.max(0, exteriorAlternations - 8) * 1.4;
+  const score =
+    meanEdge * 0.65 +
+    contrast * 0.35 +
+    pairRatio * 28 +
+    outerRatio * 18 -
+    exteriorPenalty;
+
+  return { corners, score, contrast, pairRatio };
+}
+
+function detectSaddlePeaks(
+  integral: Float64Array,
+  w: number,
+  h: number
+): { peaks: SaddlePeak[]; saddleMag: Float32Array } {
+  const saddleSigned = new Float32Array(w * h);
+  const saddleMag = new Float32Array(w * h);
+  const scales = Math.min(w, h) >= 180 ? [3, 5, 7] : [2, 4];
+
+  for (const d of scales) {
+    const pad = d + 2;
+    for (let y = pad; y < h - pad; y++) {
+      for (let x = pad; x < w - pad; x++) {
+        const q0 = queryBoxMean(integral, w, h, x - d, y - d, 1);
+        const q1 = queryBoxMean(integral, w, h, x + d, y - d, 1);
+        const q2 = queryBoxMean(integral, w, h, x + d, y + d, 1);
+        const q3 = queryBoxMean(integral, w, h, x - d, y + d, 1);
+
+        const e01 = q0 - q1;
+        const e12 = q2 - q1;
+        const e23 = q2 - q3;
+        const e30 = q0 - q3;
+
+        const pos = Math.min(e01, e12, e23, e30);
+        const neg = Math.min(-e01, -e12, -e23, -e30);
+        const fineBonus =
+          Math.abs(
+            queryBoxMean(integral, w, h, x - 2, y - 2, 0) +
+              queryBoxMean(integral, w, h, x + 2, y + 2, 0) -
+              (queryBoxMean(integral, w, h, x + 2, y - 2, 0) +
+                queryBoxMean(integral, w, h, x - 2, y + 2, 0))
+          ) * 0.12;
+
+        if (pos > 10 && pos + fineBonus > saddleMag[y * w + x]) {
+          saddleMag[y * w + x] = pos + fineBonus;
+          saddleSigned[y * w + x] = pos + fineBonus;
+        } else if (neg > 10 && neg + fineBonus > saddleMag[y * w + x]) {
+          saddleMag[y * w + x] = neg + fineBonus;
+          saddleSigned[y * w + x] = -(neg + fineBonus);
+        }
+      }
+    }
+  }
+
+  const peaks: SaddlePeak[] = [];
+  const nmsR = 3;
+  for (let y = nmsR + 2; y < h - nmsR - 2; y++) {
+    for (let x = nmsR + 2; x < w - nmsR - 2; x++) {
+      const mag = saddleMag[y * w + x];
+      if (mag < 14) continue;
+      const parity: 1 | -1 = saddleSigned[y * w + x] >= 0 ? 1 : -1;
+      let isPeak = true;
+      for (let dy = -nmsR; dy <= nmsR && isPeak; dy++) {
+        for (let dx = -nmsR; dx <= nmsR; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nbMag = saddleMag[(y + dy) * w + (x + dx)];
+          const nbParity = saddleSigned[(y + dy) * w + (x + dx)] >= 0 ? 1 : -1;
+          if (nbParity === parity && (nbMag > mag || (nbMag === mag && (dy < 0 || (dy === 0 && dx < 0))))) {
+            isPeak = false;
+            break;
+          }
+        }
+      }
+      if (isPeak) {
+        peaks.push({ x, y, parity, score: mag });
+      }
+    }
+  }
+
+  peaks.sort((a, b) => b.score - a.score);
+  return { peaks: peaks.slice(0, 200), saddleMag };
+}
+
+function buildLatticeCandidates(
+  peaks: SaddlePeak[],
+  w: number,
+  h: number
+): BoardCorners[] {
+  const candidates: BoardCorners[] = [];
+  if (peaks.length < 16) return candidates;
+
+  const minStep = Math.max(6, Math.min(w, h) * 0.025);
+  const maxStep = Math.min(w, h) * 0.16;
+  const maxSeeds = Math.min(36, peaks.length);
+  const seenCentroids = new Set<string>();
+
+  for (let si = 0; si < maxSeeds; si++) {
+    const seed = peaks[si];
+    const neighbors: Array<{ peak: SaddlePeak; dx: number; dy: number; dist: number }> = [];
+    for (let ni = 0; ni < peaks.length; ni++) {
+      const nb = peaks[ni];
+      if (nb.parity === seed.parity) continue;
+      const dx = nb.x - seed.x;
+      const dy = nb.y - seed.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= minStep && dist <= maxStep) {
+        neighbors.push({ peak: nb, dx, dy, dist });
+      }
+    }
+    neighbors.sort((a, b) => a.dist - b.dist);
+    const shortList = neighbors.slice(0, 8);
+
+    // Find nearly orthogonal (u, v) basis pairs
+    const basisPairs: Array<{ ux: number; uy: number; vx: number; vy: number }> = [];
+    for (let i = 0; i < shortList.length; i++) {
+      for (let j = i + 1; j < shortList.length; j++) {
+        const a = shortList[i];
+        const b = shortList[j];
+        const ratio = a.dist / b.dist;
+        if (ratio < 0.55 || ratio > 1.8) continue;
+        const cosT = Math.abs((a.dx * b.dx + a.dy * b.dy) / (a.dist * b.dist));
+        if (cosT > 0.45) continue;
+
+        let u = Math.abs(a.dx) >= Math.abs(b.dx) ? a : b;
+        let v = u === a ? b : a;
+        if (u.dx < 0) u = { ...u, dx: -u.dx, dy: -u.dy };
+        if (v.dy < 0) v = { ...v, dx: -v.dx, dy: -v.dy };
+        if (u.dx * v.dy - u.dy * v.dx <= 0) continue;
+        basisPairs.push({ ux: u.dx, uy: u.dy, vx: v.dx, vy: v.dy });
+        if (basisPairs.length >= 2) break;
+      }
+      if (basisPairs.length >= 2) break;
+    }
+
+    for (const basis of basisPairs) {
+      const matched = new Map<
+        string,
+        { iu: number; iv: number; x: number; y: number; ux: number; uy: number; vx: number; vy: number }
+      >();
+      const usedPeakIdx = new Set<number>([si]);
+      matched.set('0,0', {
+        iu: 0,
+        iv: 0,
+        x: seed.x,
+        y: seed.y,
+        ux: basis.ux,
+        uy: basis.uy,
+        vx: basis.vx,
+        vy: basis.vy,
+      });
+
+      const queue: string[] = ['0,0'];
+      let minU = 0;
+      let maxU = 0;
+      let minV = 0;
+      let maxV = 0;
+      const avgStep = (Math.hypot(basis.ux, basis.uy) + Math.hypot(basis.vx, basis.vy)) * 0.5;
+      const searchR = Math.max(4, avgStep * 0.36);
+
+      const dirs: Array<[number, number]> = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+
+      while (queue.length > 0 && matched.size < 49) {
+        const key = queue.shift()!;
+        const cur = matched.get(key)!;
+        for (const [du, dv] of dirs) {
+          const nu = cur.iu + du;
+          const nv = cur.iv + dv;
+          const nextMinU = Math.min(minU, nu);
+          const nextMaxU = Math.max(maxU, nu);
+          const nextMinV = Math.min(minV, nv);
+          const nextMaxV = Math.max(maxV, nv);
+          if (nextMaxU - nextMinU > 6 || nextMaxV - nextMinV > 6) continue;
+          const nKey = `${nu},${nv}`;
+          if (matched.has(nKey)) continue;
+
+          const predX = cur.x + du * cur.ux + dv * cur.vx;
+          const predY = cur.y + du * cur.uy + dv * cur.vy;
+          const expectedParity = (Math.abs(nu + nv) % 2 === 0 ? 1 : -1) * seed.parity;
+
+          let bestIdx = -1;
+          let bestDist = searchR;
+          for (let pi = 0; pi < peaks.length; pi++) {
+            if (usedPeakIdx.has(pi)) continue;
+            const pk = peaks[pi];
+            if (pk.parity !== expectedParity) continue;
+            const d = Math.hypot(pk.x - predX, pk.y - predY);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = pi;
+            }
+          }
+
+          if (bestIdx >= 0) {
+            const pk = peaks[bestIdx];
+            usedPeakIdx.add(bestIdx);
+            const nextUx =
+              du !== 0 ? cur.ux * 0.55 + ((pk.x - cur.x) / du) * 0.45 : cur.ux;
+            const nextUy =
+              du !== 0 ? cur.uy * 0.55 + ((pk.y - cur.y) / du) * 0.45 : cur.uy;
+            const nextVx =
+              dv !== 0 ? cur.vx * 0.55 + ((pk.x - cur.x) / dv) * 0.45 : cur.vx;
+            const nextVy =
+              dv !== 0 ? cur.vy * 0.55 + ((pk.y - cur.y) / dv) * 0.45 : cur.vy;
+            minU = nextMinU;
+            maxU = nextMaxU;
+            minV = nextMinV;
+            maxV = nextMaxV;
+            matched.set(nKey, {
+              iu: nu,
+              iv: nv,
+              x: pk.x,
+              y: pk.y,
+              ux: nextUx,
+              uy: nextUy,
+              vx: nextVx,
+              vy: nextVy,
+            });
+            queue.push(nKey);
+          }
+        }
+      }
+
+      const spanU = maxU - minU;
+      const spanV = maxV - minV;
+      if (matched.size < 16 || spanU < 3 || spanV < 3) continue;
+
+      const nodes = Array.from(matched.values());
+      const cx = Math.round(nodes.reduce((acc, n) => acc + n.x, 0) / nodes.length / 8);
+      const cy = Math.round(nodes.reduce((acc, n) => acc + n.y, 0) / nodes.length / 8);
+      const sigKey = `${cx},${cy},${spanU},${spanV}`;
+      if (seenCentroids.has(sigKey)) continue;
+      seenCentroids.add(sigKey);
+
+      const dstPts: Array<[number, number]> = nodes.map((n) => [n.x / w, n.y / h]);
+      const maxShiftU = 7 - spanU;
+      const maxShiftV = 7 - spanV;
+
+      for (let su = 1; su <= maxShiftU; su++) {
+        for (let sv = 1; sv <= maxShiftV; sv++) {
+          const srcPts: Array<[number, number]> = nodes.map((n) => [
+            (n.iu - minU + su) / 8,
+            (n.iv - minV + sv) / 8,
+          ]);
+          const H = solveHomographyLeastSquares(srcPts, dstPts);
+          if (!H) continue;
+          const tl = projectPoint(H, 0, 0);
+          const tr = projectPoint(H, 1, 0);
+          const br = projectPoint(H, 1, 1);
+          const bl = projectPoint(H, 0, 1);
+          if (tl && tr && br && bl) {
+            candidates.push([tl, tr, br, bl]);
+          }
+        }
+      }
+    }
+  }
+
+  return candidates;
+}
+
+function findAxisSpansFromProfile(profile: Float32Array, len: number): Array<[number, number]> {
+  let maxVal = 0;
+  for (let i = 0; i < len; i++) {
+    if (profile[i] > maxVal) maxVal = profile[i];
+  }
+  if (maxVal <= 0) return [];
+
+  const peaks: Array<{ pos: number; val: number }> = [];
+  const minVal = maxVal * 0.22;
+  for (let i = 3; i < len - 3; i++) {
+    const v = profile[i];
+    if (v < minVal) continue;
+    if (
+      v >= profile[i - 1] &&
+      v >= profile[i + 1] &&
+      v >= profile[i - 2] &&
+      v >= profile[i + 2]
+    ) {
+      peaks.push({ pos: i, val: v });
+    }
+  }
+
+  peaks.sort((a, b) => b.val - a.val);
+  const topPeaks = peaks.slice(0, 20).sort((a, b) => a.pos - b.pos);
+  const scoredSpans: Array<{ start: number; end: number; score: number }> = [];
+
+  for (let i = 0; i < topPeaks.length; i++) {
+    for (let j = i + 1; j < topPeaks.length; j++) {
+      const span = topPeaks[j].pos - topPeaks[i].pos;
+      for (const intervals of [6, 5, 4]) {
+        const step = span / intervals;
+        if (step < len * 0.035 || step * 8 > len * 1.15) continue;
+        for (let firstIdx = 1; firstIdx <= 7 - intervals; firstIdx++) {
+          const x0 = topPeaks[i].pos - firstIdx * step;
+          const x8 = x0 + 8 * step;
+          if (x0 < -len * 0.05 || x8 > len * 1.05) continue;
+          let hitScore = 0;
+          let hits = 0;
+          for (let line = 1; line <= 7; line++) {
+            const target = x0 + line * step;
+            let bestLine = 0;
+            for (const pk of topPeaks) {
+              if (Math.abs(pk.pos - target) <= step * 0.25) {
+                if (pk.val > bestLine) bestLine = pk.val;
+              }
+            }
+            if (bestLine > 0) {
+              hits++;
+              hitScore += bestLine;
+            }
+          }
+          if (hits >= 5) {
+            scoredSpans.push({ start: x0 / len, end: x8 / len, score: hitScore });
+          }
+        }
+      }
+    }
+  }
+
+  scoredSpans.sort((a, b) => b.score - a.score);
+  const unique: Array<[number, number]> = [];
+  for (const s of scoredSpans) {
+    if (
+      !unique.some(
+        (u) => Math.abs(u[0] - s.start) < 0.025 && Math.abs(u[1] - s.end) < 0.025
+      )
+    ) {
+      unique.push([s.start, s.end]);
+      if (unique.length >= 4) break;
+    }
+  }
+  return unique;
+}
+
+function buildProfileCandidates(
+  saddleMag: Float32Array,
+  w: number,
+  h: number
+): BoardCorners[] {
+  const colProfile = new Float32Array(w);
+  const rowProfile = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    let rSum = 0;
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const m = saddleMag[rowOff + x];
+      rSum += m;
+      colProfile[x] += m;
+    }
+    rowProfile[y] = rSum;
+  }
+
+  const xSpans = findAxisSpansFromProfile(colProfile, w);
+  const ySpans = findAxisSpansFromProfile(rowProfile, h);
+  const candidates: BoardCorners[] = [];
+
+  for (const [x0, x1] of xSpans) {
+    for (const [y0, y1] of ySpans) {
+      const bw = (x1 - x0) * w;
+      const bh = (y1 - y0) * h;
+      const ratio = bw / Math.max(1, bh);
+      if (ratio < 0.55 || ratio > 1.8) continue;
+      candidates.push([
+        { x: x0, y: y0 },
+        { x: x1, y: y0 },
+        { x: x1, y: y1 },
+        { x: x0, y: y1 },
+      ]);
+    }
+  }
+
+  return candidates;
+}
+
+function cloneCorners(c: BoardCorners): BoardCorners {
+  return [{ ...c[0] }, { ...c[1] }, { ...c[2] }, { ...c[3] }];
+}
+
+function refineBoardCorners(
+  gray: Float32Array,
+  w: number,
+  h: number,
+  initial: CandidateEval
+): CandidateEval {
+  let best = initial;
+  const steps = [0.012, 0.005, 0.002];
+
+  for (const step of steps) {
+    let improved = true;
+    let passes = 0;
+    while (improved && passes < 4) {
+      improved = false;
+      passes++;
+
+      // Individual corner coordinate search
+      for (let ci = 0; ci < 4; ci++) {
+        for (const axis of ['x', 'y'] as const) {
+          for (const dir of [-1, 1]) {
+            const trial = cloneCorners(best.corners);
+            trial[ci][axis] += dir * step;
+            const res = evaluateBoardCandidate(gray, w, h, trial);
+            if (res && res.score > best.score + 0.05) {
+              best = res;
+              improved = true;
+            }
+          }
+        }
+      }
+
+      // Uniform edge shifts (helps expand/contract full borders cleanly)
+      const edgeGroups: Array<{ indices: [number, number]; axis: 'x' | 'y' }> = [
+        { indices: [0, 1], axis: 'y' },
+        { indices: [2, 3], axis: 'y' },
+        { indices: [0, 3], axis: 'x' },
+        { indices: [1, 2], axis: 'x' },
+      ];
+      for (const grp of edgeGroups) {
+        for (const dir of [-1, 1]) {
+          const trial = cloneCorners(best.corners);
+          trial[grp.indices[0]][grp.axis] += dir * step;
+          trial[grp.indices[1]][grp.axis] += dir * step;
+          const res = evaluateBoardCandidate(gray, w, h, trial);
+          if (res && res.score > best.score + 0.05) {
+            best = res;
+            improved = true;
+          }
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Scans a live RGBA frame for an alternating 8x8 chessboard grid and returns
+ * normalized [topLeft, topRight, bottomRight, bottomLeft] corner coordinates,
+ * or null if no clear chessboard grid is found.
+ */
+export function autoDetectBoardCorners(imageData: ImageDataLike): BoardCorners | null {
+  if (
+    !imageData ||
+    imageData.width < 32 ||
+    imageData.height < 32 ||
+    imageData.data.length < imageData.width * imageData.height * 4
+  ) {
+    return null;
+  }
+
+  const { gray, w, h } = downsampleRgbaToGray(imageData, 320);
+  const integral = buildIntegralImage(gray, w, h);
+  const { peaks, saddleMag } = detectSaddlePeaks(integral, w, h);
+
+  const candidates = [
+    ...buildLatticeCandidates(peaks, w, h),
+    ...buildProfileCandidates(saddleMag, w, h),
+  ];
+
+  const evaluated: CandidateEval[] = [];
+  for (const cand of candidates) {
+    const res = evaluateBoardCandidate(gray, w, h, cand);
+    if (res) evaluated.push(res);
+  }
+
+  if (evaluated.length === 0) return null;
+
+  evaluated.sort((a, b) => b.score - a.score);
+  const topCandidates = evaluated.slice(0, 2);
+  let best = refineBoardCorners(gray, w, h, topCandidates[0]);
+  if (topCandidates.length > 1) {
+    const second = refineBoardCorners(gray, w, h, topCandidates[1]);
+    if (second.score > best.score) best = second;
+  }
+
+  if (best.contrast < 12 || best.pairRatio < 0.62 || best.score < 22) {
+    return null;
+  }
+
+  return [
+    { x: clamp01(best.corners[0].x), y: clamp01(best.corners[0].y) },
+    { x: clamp01(best.corners[1].x), y: clamp01(best.corners[1].y) },
+    { x: clamp01(best.corners[2].x), y: clamp01(best.corners[2].y) },
+    { x: clamp01(best.corners[3].x), y: clamp01(best.corners[3].y) },
+  ];
 }

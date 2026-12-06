@@ -31,8 +31,7 @@ interface CameraHudWidgetProps {
   enableSignal: number;
 }
 
-const FRAME_CAPTURE_W = 640;
-const FRAME_CAPTURE_H = 360;
+const MAX_CAPTURE_DIM = 640;
 const CALIBRATION_STORAGE_KEY = 'orion_chess_cam_calibration_v1';
 
 function loadSavedCalibration(): { corners: BoardCorners; mirrorX: boolean } {
@@ -67,9 +66,13 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
   const [isMinimized, setIsMinimized] = useState(false);
   const [corners, setCorners] = useState<BoardCorners>(savedCal.current.corners);
   const [mirrorX, setMirrorX] = useState(savedCal.current.mirrorX);
-  const [detectMode, setDetectMode] = useState<'opponent' | 'both'>('opponent');
+  const [detectMode, setDetectMode] = useState<'opponent' | 'both'>('both');
   const [status, setStatus] = useState<DetectionStatus>({ kind: 'idle' });
   const [lastDetectedSan, setLastDetectedSan] = useState<string | null>(null);
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({
+    width: 16,
+    height: 9,
+  });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -104,6 +107,16 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
   useEffect(() => {
     onDetectedMoveRef.current = onDetectedMove;
   }, [onDetectedMove]);
+
+  const syncVideoDims = useCallback(() => {
+    const el = videoRef.current;
+    if (!el || el.videoWidth <= 0 || el.videoHeight <= 0) return;
+    setVideoDims((prev) =>
+      prev.width === el.videoWidth && prev.height === el.videoHeight
+        ? prev
+        : { width: el.videoWidth, height: el.videoHeight }
+    );
+  }, []);
 
   const stopCameraHardware = useCallback(() => {
     const activeStream = streamRef.current;
@@ -157,6 +170,16 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
         });
       }
 
+      const trackSettings = mediaStream.getVideoTracks()[0]?.getSettings();
+      if (
+        trackSettings?.width &&
+        trackSettings?.height &&
+        trackSettings.width > 0 &&
+        trackSettings.height > 0
+      ) {
+        setVideoDims({ width: trackSettings.width, height: trackSettings.height });
+      }
+
       streamRef.current = mediaStream;
       setStream(mediaStream);
       onCameraActiveChange(true);
@@ -196,7 +219,7 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
     }
   }, [enableSignal, isCameraActive, startCameraHardware]);
 
-  // Attach live stream to hidden/preview <video>
+  // Attach live stream to preview <video>
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
@@ -213,22 +236,30 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
       const video = videoRef.current;
       if (!video || video.readyState < 2) return null;
 
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 360;
+      const scale = Math.min(1, MAX_CAPTURE_DIM / Math.max(vw, vh));
+      const captureW = Math.max(64, Math.round(vw * scale));
+      const captureH = Math.max(64, Math.round(vh * scale));
+
       if (!offscreenCanvasRef.current) {
         offscreenCanvasRef.current = document.createElement('canvas');
-        offscreenCanvasRef.current.width = FRAME_CAPTURE_W;
-        offscreenCanvasRef.current.height = FRAME_CAPTURE_H;
       }
       const canvas = offscreenCanvasRef.current;
+      if (canvas.width !== captureW || canvas.height !== captureH) {
+        canvas.width = captureW;
+        canvas.height = captureH;
+      }
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
-      ctx.drawImage(video, 0, 0, FRAME_CAPTURE_W, FRAME_CAPTURE_H);
-      const imageData = ctx.getImageData(0, 0, FRAME_CAPTURE_W, FRAME_CAPTURE_H);
+      ctx.drawImage(video, 0, 0, captureW, captureH);
+      const imageData = ctx.getImageData(0, 0, captureW, captureH);
 
       const H = computeBoardToSourceHomography(
         activeCorners,
-        FRAME_CAPTURE_W,
-        FRAME_CAPTURE_H,
+        captureW,
+        captureH,
         WARPED_BOARD_SIZE,
         activeMirror
       );
@@ -236,8 +267,8 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
 
       const warpedGray = warpFrameToBoardGray(
         imageData.data,
-        FRAME_CAPTURE_W,
-        FRAME_CAPTURE_H,
+        captureW,
+        captureH,
         H,
         activeMirror,
         WARPED_BOARD_SIZE
@@ -300,7 +331,6 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
       }
 
       if (detectModeRef.current === 'opponent' && !isOpponentTurn) {
-        // Still feed frame signatures into detector to maintain fresh motion reference
         setStatus({ kind: 'idle' });
         return;
       }
@@ -336,7 +366,9 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
   const chessTurn = new Chess(fen).turn();
   const waitingForOpponent = chessTurn !== userColor;
 
-  let statusLine = 'Watching for opponent move…';
+  let statusLine = waitingForOpponent
+    ? 'Watching for opponent move…'
+    : 'Watching for your move (Both)…';
   if (status.kind === 'occluded') {
     statusLine = 'Hand / cursor obstruction — paused…';
   } else if (status.kind === 'settling') {
@@ -347,15 +379,17 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
     statusLine = 'Your turn (move manually or toggle Both)';
   }
 
+  const aspectRatio = videoDims.width / Math.max(1, videoDims.height);
+
   return (
     <>
-      <div className="fixed right-4 bottom-4 z-40">
+      <div className="relative z-20 w-full lg:fixed lg:right-4 lg:bottom-4 lg:z-40 lg:w-auto">
         {!isCameraActive ? (
-          <div className="glass-panel flex flex-col items-end gap-2 rounded-2xl p-3">
-            <div className="flex items-center gap-2.5">
+          <div className="glass-panel flex w-full flex-col gap-2 rounded-2xl p-3 lg:w-auto lg:items-end">
+            <div className="flex w-full items-center justify-between gap-2.5 lg:w-auto lg:justify-end">
               <div className="flex items-center gap-1.5 text-xs text-slate-300">
                 <CameraOff className="h-3.5 w-3.5 text-slate-400" />
-                <span>Cam Off</span>
+                <span>Live Vision • Cam Off</span>
               </div>
               <button
                 type="button"
@@ -367,12 +401,12 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
               </button>
             </div>
             {cameraError && (
-              <p className="max-w-[230px] text-[11px] text-rose-300">{cameraError}</p>
+              <p className="text-[11px] text-rose-300 lg:max-w-[230px]">{cameraError}</p>
             )}
           </div>
         ) : (
-          <div className="glass-panel w-64 overflow-hidden rounded-2xl border border-cyan-400/30 shadow-2xl">
-            {/* Compact Corner Widget Header */}
+          <div className="glass-panel w-full overflow-hidden rounded-2xl border border-cyan-400/30 shadow-2xl lg:w-64">
+            {/* Header */}
             <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
               <div className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
@@ -407,30 +441,42 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
               </div>
             </div>
 
-            {/* Live Video Feed */}
-            <div className={isMinimized ? 'h-0 overflow-hidden' : 'relative bg-black'}>
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`aspect-video w-full object-fill ${mirrorX ? '-scale-x-100' : ''}`}
-              />
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 h-full w-full"
+            {/* Live Video Feed (Natural Aspect Ratio, up to 65vh on mobile) */}
+            <div className={isMinimized ? 'h-0 overflow-hidden' : 'flex justify-center bg-black/95'}>
+              <div
+                style={{
+                  aspectRatio: `${videoDims.width} / ${videoDims.height}`,
+                  width: `min(100%, calc(var(--hud-preview-max-h) * ${aspectRatio.toFixed(6)}))`,
+                  maxHeight: 'var(--hud-preview-max-h)',
+                }}
+                className="relative overflow-hidden bg-slate-900 [--hud-preview-max-h:65vh] lg:[--hud-preview-max-h:42vh]"
               >
-                <polygon
-                  points={corners.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
-                  fill="none"
-                  stroke="rgba(34, 211, 238, 0.75)"
-                  strokeWidth="0.9"
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  onLoadedMetadata={syncVideoDims}
+                  onLoadedData={syncVideoDims}
+                  onResize={syncVideoDims}
+                  className={`h-full w-full object-contain ${mirrorX ? '-scale-x-100' : ''}`}
                 />
-              </svg>
-              <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-200">
-                <ShieldCheck className="h-3 w-3 text-emerald-400" />
-                No Storage
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 h-full w-full"
+                >
+                  <polygon
+                    points={corners.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                    fill="none"
+                    stroke="rgba(34, 211, 238, 0.75)"
+                    strokeWidth="0.9"
+                  />
+                </svg>
+                <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-200">
+                  <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                  No Storage
+                </div>
               </div>
             </div>
 
@@ -469,13 +515,14 @@ export const CameraHudWidget: React.FC<CameraHudWidgetProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  setDetectMode((m) => (m === 'opponent' ? 'both' : 'opponent'))
+                  setDetectMode((m) => (m === 'both' ? 'opponent' : 'both'))
                 }
+                title="Both automatically tracks both your external moves and opponent moves; Opponent Only waits for your manual input on your turn."
                 className="w-full rounded-lg border border-white/10 bg-slate-900/70 px-2 py-1 text-[10px] text-slate-300 transition hover:border-cyan-400/35"
               >
                 Auto-Detect:{' '}
                 <span className="font-semibold text-cyan-300">
-                  {detectMode === 'opponent' ? 'Opponent Moves Only' : 'Both Sides'}
+                  {detectMode === 'both' ? 'Both' : 'Opponent Only'}
                 </span>
               </button>
             </div>

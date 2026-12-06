@@ -628,6 +628,16 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           </div>
         </section>
 
+        {/* Mobile/Tablet (< 1024px) Docked Live Vision Card; Desktop (>= 1024px) Corner HUD */}
+        <CameraHudWidget
+          fen={fen}
+          userColor={userColor}
+          isCameraActive={isCameraActive}
+          onCameraActiveChange={setIsCameraActive}
+          onDetectedMove={applySequentialMove}
+          enableSignal={cameraEnableSignal}
+        />
+
         {/* 3/10 (30%) Tactical Intelligence Sidebar */}
         <div className="w-full lg:h-[calc(100vh-5.75rem)] lg:w-[30%]">
           <TacticalSidebar
@@ -644,16 +654,6 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           />
         </div>
       </main>
-
-      {/* Corner-Docked Cam On / Off Toggle Widget + Calibration Overlay */}
-      <CameraHudWidget
-        fen={fen}
-        userColor={userColor}
-        isCameraActive={isCameraActive}
-        onCameraActiveChange={setIsCameraActive}
-        onDetectedMove={applySequentialMove}
-        enableSignal={cameraEnableSignal}
-      />
     </div>
   );
 };

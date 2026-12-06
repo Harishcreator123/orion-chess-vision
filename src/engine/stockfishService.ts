@@ -1,13 +1,54 @@
-import { Chess, type Color, type Square } from 'chess.js';
+import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
 import {
   buildFlippedTurnFen,
   explainBestMovePurpose,
+  scanTacticalThreats,
 } from './tacticalAnalyzer';
 import {
   parseBestMoveLine,
   parseUciInfoLine,
   type UciPvLine,
 } from './uciParser';
+
+export type EnginePlaystyleMode = 'humanized' | 'pure';
+
+export type HumanizedStrategyKind =
+  | 'pure_engine'
+  | 'guardrail_pv1'
+  | 'opening_irregular'
+  | 'safe_lead_cushion';
+
+export interface EnginePvLine {
+  multipv: number;
+  depth: number;
+  evalCpForUser: number | null;
+  mateInForUser: number | null;
+  sanLine: string[];
+  uciLine: string[];
+}
+
+export interface EngineBestMove {
+  uci: string;
+  san: string;
+  from: Square;
+  to: Square;
+  purposes: string[];
+  chosenMultiPv?: number;
+  strategy?: HumanizedStrategyKind;
+  rationale?: string;
+}
+
+export interface HumanizedMoveSelection {
+  selectedPv: EnginePvLine;
+  uci: string;
+  san: string;
+  from: Square;
+  to: Square;
+  promotion?: PieceSymbol;
+  chosenMultiPv: number;
+  strategy: HumanizedStrategyKind;
+  rationale: string;
+}
 
 export interface EngineAnalysisResult {
   fen: string;
@@ -19,28 +60,23 @@ export interface EngineAnalysisResult {
   multiThreaded: boolean;
   evalCpForUser: number | null;
   mateInForUser: number | null;
-  bestMove: {
-    uci: string;
-    san: string;
-    from: Square;
-    to: Square;
-    purposes: string[];
-  } | null;
+  bestMove: EngineBestMove | null;
+  pureBestMove?: EngineBestMove | null;
   opponentThreatMove: {
     uci: string;
     san: string;
     from: Square;
     to: Square;
   } | null;
-  pvLines: Array<{
-    multipv: number;
-    depth: number;
-    evalCpForUser: number | null;
-    mateInForUser: number | null;
-    sanLine: string[];
-    uciLine: string[];
-  }>;
+  pvLines: EnginePvLine[];
 }
+
+const MAIN_ANALYSIS_BUDGET_MS = 4200;
+const GRACEFUL_STOP_MS = 4500;
+const HARD_WATCHDOG_MS = 4800;
+const OPPONENT_EVAL_BUDGET_MS = 900;
+const OPPONENT_WATCHDOG_MS = 1300;
+const INFO_EMIT_THROTTLE_MS = 120;
 
 function uciLineToSan(fen: string, uciMoves: string[], maxMoves = 6): string[] {
   const chess = new Chess(fen);
@@ -51,7 +87,7 @@ function uciLineToSan(fen: string, uciMoves: string[], maxMoves = 6): string[] {
       const m = chess.move({
         from: uci.slice(0, 2) as Square,
         to: uci.slice(2, 4) as Square,
-        promotion: uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
+        promotion: uci.length > 4 ? (uci[4] as PieceSymbol) : undefined,
       });
       sans.push(m.san);
     } catch {
@@ -64,21 +100,226 @@ function uciLineToSan(fen: string, uciMoves: string[], maxMoves = 6): string[] {
 function uciToMoveDetail(
   fen: string,
   uci: string
-): { uci: string; san: string; from: Square; to: Square } | null {
+): { uci: string; san: string; from: Square; to: Square; promotion?: PieceSymbol } | null {
   if (!uci || uci.length < 4) return null;
   const chess = new Chess(fen);
   const from = uci.slice(0, 2) as Square;
   const to = uci.slice(2, 4) as Square;
+  const promotion = uci.length > 4 ? (uci[4] as PieceSymbol) : undefined;
   try {
-    const m = chess.move({
-      from,
-      to,
-      promotion: uci.length > 4 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
-    });
-    return { uci, san: m.san, from, to };
+    const m = chess.move({ from, to, promotion });
+    return { uci, san: m.san, from, to, promotion };
   } catch {
     return null;
   }
+}
+
+function allowsImmediateMateInOne(fen: string, uci: string): boolean {
+  if (!uci || uci.length < 4) return true;
+  try {
+    const after = new Chess(fen);
+    after.move({
+      from: uci.slice(0, 2) as Square,
+      to: uci.slice(2, 4) as Square,
+      promotion: uci.length > 4 ? (uci[4] as PieceSymbol) : undefined,
+    });
+    if (after.isCheckmate()) return false;
+    return after.moves().some((san) => san.endsWith('#'));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Selects a natural, human-like expert move across Stockfish MultiPV 4 candidates
+ * while enforcing strict tactical, evaluation, and endgame guardrails.
+ */
+export function selectHumanizedExpertMove(
+  pvLines: EnginePvLine[],
+  fen: string,
+  moveNumber: number,
+  userColor: Color,
+  rng: () => number = Math.random
+): HumanizedMoveSelection | null {
+  const sorted = [...pvLines].sort((a, b) => a.multipv - b.multipv);
+  const pv1 = sorted[0];
+  if (!pv1 || pv1.uciLine.length === 0) return null;
+
+  const pv1Move = uciToMoveDetail(fen, pv1.uciLine[0]);
+  if (!pv1Move) return null;
+
+  const lockPv1 = (
+    strategy: HumanizedStrategyKind,
+    rationale: string
+  ): HumanizedMoveSelection => ({
+    selectedPv: pv1,
+    uci: pv1Move.uci,
+    san: pv1Move.san,
+    from: pv1Move.from,
+    to: pv1Move.to,
+    promotion: pv1Move.promotion,
+    chosenMultiPv: pv1.multipv,
+    strategy,
+    rationale,
+  });
+
+  // Guardrail 1: Endgame (Move 19+) locks strictly onto PV #1 to convert cleanly
+  if (moveNumber >= 19) {
+    return lockPv1('guardrail_pv1', 'Endgame conversion (Move 19+): locked to PV #1.');
+  }
+
+  // Guardrail 2: Under check, fork, or active enemy piece attack -> lock onto PV #1
+  const chess = new Chess(fen);
+  const scan = scanTacticalThreats(fen, userColor);
+  const underSevereAttack =
+    chess.inCheck() ||
+    scan.inCheck ||
+    scan.forks.length > 0 ||
+    scan.directAttacks.some((a) => a.severity === 'critical' || a.severity === 'high');
+
+  if (underSevereAttack) {
+    return lockPv1(
+      'guardrail_pv1',
+      'Active check or tactical threat detected: locked to PV #1 defense.'
+    );
+  }
+
+  // Guardrail 3: Forced mate lines or behind in evaluation (< -0.35) -> lock onto PV #1
+  if (pv1.mateInForUser !== null) {
+    return lockPv1('guardrail_pv1', 'Forced mate sequence active: locked to PV #1.');
+  }
+  const pv1Eval = pv1.evalCpForUser;
+  if (pv1Eval === null || pv1Eval < -35) {
+    return lockPv1(
+      'guardrail_pv1',
+      'Behind in evaluation: locked to PV #1 for maximum resilience.'
+    );
+  }
+
+  // Guardrail 4: Tactical "only-move" position (PV #2 drops > 110 cp or loses to mate)
+  const pv2 = sorted[1];
+  if (!pv2 || pv2.uciLine.length === 0) {
+    return lockPv1('guardrail_pv1', 'Single viable line available: locked to PV #1.');
+  }
+  if (pv2.mateInForUser !== null && pv2.mateInForUser < 0) {
+    return lockPv1('guardrail_pv1', 'Only-move defense against mate: locked to PV #1.');
+  }
+  if (pv2.evalCpForUser !== null && pv1Eval - pv2.evalCpForUser > 110) {
+    return lockPv1(
+      'guardrail_pv1',
+      `Tactical only-move (+${((pv1Eval - pv2.evalCpForUser) / 100).toFixed(2)} edge): locked to PV #1.`
+    );
+  }
+
+  const roll = rng();
+
+  // Mode A: Safe Lead Cushion (Ahead by >= +1.50 pawns)
+  if (pv1Eval >= 150) {
+    const safeCushionPool = sorted.slice(1, 4).filter((cand) => {
+      if (cand.uciLine.length === 0) return false;
+      if (cand.mateInForUser !== null || cand.evalCpForUser === null) return false;
+      const drop = pv1Eval - cand.evalCpForUser;
+      if (drop < 0 || drop > 95) return false;
+      if (cand.evalCpForUser < 120) return false; // Must strictly preserve >= +1.20 pawns
+      return !allowsImmediateMateInOne(fen, cand.uciLine[0]);
+    });
+
+    if (safeCushionPool.length > 0 && roll < 0.45) {
+      const subRoll = roll / 0.45;
+      const pickIdx =
+        safeCushionPool.length === 1
+          ? 0
+          : subRoll < 0.62
+            ? 0
+            : Math.min(safeCushionPool.length - 1, 1 + Math.floor((subRoll - 0.62) * 3));
+      const chosen = safeCushionPool[pickIdx];
+      const detail = uciToMoveDetail(fen, chosen.uciLine[0]);
+      if (detail) {
+        const dropCp = pv1Eval - (chosen.evalCpForUser ?? pv1Eval);
+        return {
+          selectedPv: chosen,
+          uci: detail.uci,
+          san: detail.san,
+          from: detail.from,
+          to: detail.to,
+          promotion: detail.promotion,
+          chosenMultiPv: chosen.multipv,
+          strategy: 'safe_lead_cushion',
+          rationale: `Safe lead cushion (PV #${chosen.multipv}, -${(dropCp / 100).toFixed(2)}, preserves +${((chosen.evalCpForUser ?? 120) / 100).toFixed(2)}).`,
+        };
+      }
+    }
+
+    return lockPv1(
+      'guardrail_pv1',
+      'Holding winning lead cleanly with PV #1.'
+    );
+  }
+
+  // Mode B: Opening & First-Half Irregularity (Moves 1–18)
+  const openingPool = sorted.slice(1, 3).filter((cand) => {
+    if (cand.uciLine.length === 0) return false;
+    if (cand.mateInForUser !== null || cand.evalCpForUser === null) return false;
+    const drop = pv1Eval - cand.evalCpForUser;
+    if (drop < 0 || drop > 85) return false;
+    if (cand.evalCpForUser < -35) return false; // Never drop below -0.35 pawns
+    return !allowsImmediateMateInOne(fen, cand.uciLine[0]);
+  });
+
+  if (openingPool.length > 0 && roll < 0.45) {
+    const subRoll = roll / 0.45;
+    const chosen =
+      openingPool.length >= 2 && subRoll >= 0.62 ? openingPool[1] : openingPool[0];
+    const detail = uciToMoveDetail(fen, chosen.uciLine[0]);
+    if (detail) {
+      const dropCp = pv1Eval - (chosen.evalCpForUser ?? pv1Eval);
+      return {
+        selectedPv: chosen,
+        uci: detail.uci,
+        san: detail.san,
+        from: detail.from,
+        to: detail.to,
+        promotion: detail.promotion,
+        chosenMultiPv: chosen.multipv,
+        strategy: 'opening_irregular',
+        rationale: `Humanized anti-pattern pick (PV #${chosen.multipv}, ${dropCp} cp delta from #1).`,
+      };
+    }
+  }
+
+  return lockPv1(
+    'guardrail_pv1',
+    'Natural expert baseline selected PV #1.'
+  );
+}
+
+function buildBestMovePayload(
+  fen: string,
+  turn: Color,
+  pvLine: EnginePvLine,
+  strategy: HumanizedStrategyKind,
+  rationale: string
+): EngineBestMove | null {
+  const uci = pvLine.uciLine[0];
+  if (!uci) return null;
+  const explained = explainBestMovePurpose(
+    fen,
+    uci,
+    turn,
+    pvLine.evalCpForUser,
+    pvLine.mateInForUser
+  );
+  if (!explained) return null;
+  return {
+    uci,
+    san: explained.san,
+    from: explained.from,
+    to: explained.to,
+    purposes: explained.purposes,
+    chosenMultiPv: pvLine.multipv,
+    strategy,
+    rationale,
+  };
 }
 
 type SearchPhase = 'idle' | 'stopping' | 'main' | 'threat';
@@ -94,7 +335,9 @@ export class StockfishWorkerClient {
   private activeFen = '';
   private activeUserColor: Color = 'w';
   private activeStartTs = 0;
-  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastProgressEmitTs = 0;
+  private gracefulStopTimer: ReturnType<typeof setTimeout> | null = null;
+  private hardWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private pvMap = new Map<number, UciPvLine>();
   private latestBestMoveUci: string | null = null;
   private latestThreatMove: EngineAnalysisResult['opponentThreatMove'] = null;
@@ -181,7 +424,7 @@ export class StockfishWorkerClient {
             worker.postMessage('setoption name Hash value 64');
             worker.postMessage('setoption name Skill Level value 20');
             worker.postMessage('setoption name UCI_LimitStrength value false');
-            worker.postMessage('setoption name MultiPV value 3');
+            worker.postMessage('setoption name MultiPV value 4');
             worker.postMessage('isready');
           }
           return;
@@ -191,7 +434,6 @@ export class StockfishWorkerClient {
           if (line === 'readyok') {
             clearTimeout(bootTimeout);
             this.ready = true;
-            // Attach steady-state message handler
             worker.onmessage = (msgEv) => {
               const msg =
                 typeof msgEv.data === 'string' ? msgEv.data : String(msgEv.data ?? '');
@@ -207,10 +449,14 @@ export class StockfishWorkerClient {
     });
   }
 
-  private clearWatchdog(): void {
-    if (this.watchdogTimer !== null) {
-      clearTimeout(this.watchdogTimer);
-      this.watchdogTimer = null;
+  private clearTimers(): void {
+    if (this.gracefulStopTimer !== null) {
+      clearTimeout(this.gracefulStopTimer);
+      this.gracefulStopTimer = null;
+    }
+    if (this.hardWatchdogTimer !== null) {
+      clearTimeout(this.hardWatchdogTimer);
+      this.hardWatchdogTimer = null;
     }
   }
 
@@ -223,7 +469,7 @@ export class StockfishWorkerClient {
     if (chess.isGameOver()) {
       this.activeRunId++;
       this.phase = 'idle';
-      this.clearWatchdog();
+      this.clearTimers();
       onUpdate({
         fen,
         userColor,
@@ -239,6 +485,7 @@ export class StockfishWorkerClient {
           : 0,
         mateInForUser: chess.isCheckmate() ? 0 : null,
         bestMove: null,
+        pureBestMove: null,
         opponentThreatMove: null,
         pvLines: [],
       });
@@ -252,7 +499,7 @@ export class StockfishWorkerClient {
       const wasStopping = this.phase === 'stopping';
       this.pendingStart = { fen, userColor, onUpdate };
       this.activeRunId++;
-      this.clearWatchdog();
+      this.clearTimers();
       if (!wasStopping) {
         this.phase = 'stopping';
         this.worker.postMessage('stop');
@@ -276,6 +523,7 @@ export class StockfishWorkerClient {
     this.activeFen = fen;
     this.activeUserColor = userColor;
     this.activeStartTs = performance.now();
+    this.lastProgressEmitTs = this.activeStartTs;
     this.pvMap.clear();
     this.latestBestMoveUci = null;
     this.latestThreatMove = null;
@@ -284,25 +532,35 @@ export class StockfishWorkerClient {
 
     const isUserTurn = new Chess(fen).turn() === userColor;
 
-    // Emit immediate searching status
+    // Emit initial searching status with null bestMove (zero arrow flicker while thinking)
     onUpdate(this.buildSnapshot(true));
 
-    this.worker.postMessage(`setoption name MultiPV value ${isUserTurn ? 3 : 1}`);
+    this.worker.postMessage(`setoption name MultiPV value ${isUserTurn ? 4 : 1}`);
     this.worker.postMessage(`position fen ${fen}`);
     if (isUserTurn) {
-      // Full 3500+ Elo search for User's turn: Depth 22 target with strict 8000ms cap (< 10s total)
-      this.worker.postMessage('go depth 22 movetime 8000');
+      // MultiPV 4 deep search with strict 4.2s analysis budget
+      this.worker.postMessage(`go depth 22 movetime ${MAIN_ANALYSIS_BUDGET_MS}`);
     } else {
-      // Opponent turn: quick position-eval pass only (never suggests opponent moves)
-      this.worker.postMessage('go depth 14 movetime 1000');
+      // Opponent turn: eval-only pass (never suggests opponent moves)
+      this.worker.postMessage(`go depth 14 movetime ${OPPONENT_EVAL_BUDGET_MS}`);
     }
 
-    this.clearWatchdog();
-    this.watchdogTimer = setTimeout(() => {
-      if (this.activeRunId === runId && this.phase === 'main') {
+    this.clearTimers();
+    this.gracefulStopTimer = setTimeout(() => {
+      if (this.activeRunId === runId && this.phase !== 'idle') {
         this.worker?.postMessage('stop');
       }
-    }, isUserTurn ? 8800 : 1400);
+    }, isUserTurn ? GRACEFUL_STOP_MS : OPPONENT_WATCHDOG_MS - 150);
+
+    // Hard 4.8s watchdog cap guarantees completion under 5 seconds even on slow WASM threads
+    this.hardWatchdogTimer = setTimeout(() => {
+      if (this.activeRunId === runId && this.phase !== 'idle') {
+        this.worker?.postMessage('stop');
+        this.pendingThreatProbe = null;
+        this.phase = 'idle';
+        this.onUpdateCb?.(this.buildSnapshot(false));
+      }
+    }, isUserTurn ? HARD_WATCHDOG_MS : OPPONENT_WATCHDOG_MS);
   }
 
   private handleEngineMessage(line: string): void {
@@ -326,14 +584,18 @@ export class StockfishWorkerClient {
       if (parsed.multipv === 1 && parsed.pv[0]) {
         this.latestBestMoveUci = parsed.pv[0];
       }
-      this.onUpdateCb?.(this.buildSnapshot(true));
+
+      // Throttled progress update only (never emits intermediate candidate arrows)
+      const now = performance.now();
+      if (now - this.lastProgressEmitTs >= INFO_EMIT_THROTTLE_MS) {
+        this.lastProgressEmitTs = now;
+        this.onUpdateCb?.(this.buildSnapshot(true));
+      }
       return;
     }
 
     if (line.startsWith('bestmove ')) {
-      this.clearWatchdog();
       if (this.phase === 'stopping') {
-        // Wait for readyok sent immediately after stop
         return;
       }
 
@@ -346,41 +608,40 @@ export class StockfishWorkerClient {
 
         const turn = new Chess(this.activeFen).turn();
 
-        // Never suggest or emit opponent moves during opponent's turn;
-        // finish cleanly after recording position eval for move grading & eval bar.
+        // Never suggest or emit opponent moves during opponent's turn
         if (turn !== this.activeUserColor) {
+          this.clearTimers();
           this.latestThreatMove = null;
           this.phase = 'idle';
           this.onUpdateCb?.(this.buildSnapshot(false));
           return;
         }
 
-        // If it's user's turn, run a quick <= 400ms opponent threat probe (null-move turn flip)
-        const flippedFen = buildFlippedTurnFen(this.activeFen);
+        // Optional quick opponent threat probe ONLY if well within the 4.8s hard budget
+        const elapsed = performance.now() - this.activeStartTs;
+        const remaining = HARD_WATCHDOG_MS - 350 - elapsed;
+        const flippedFen = remaining >= 240 ? buildFlippedTurnFen(this.activeFen) : null;
         if (flippedFen && this.worker) {
           const runId = this.activeRunId;
+          const probeBudget = Math.min(280, Math.floor(remaining));
           this.phase = 'threat';
           this.pendingThreatProbe = { runId, flippedFen };
-          // Emit current best move immediately while threat arrow resolves in <400ms
           this.onUpdateCb?.(this.buildSnapshot(true));
 
           this.worker.postMessage('setoption name MultiPV value 1');
           this.worker.postMessage(`position fen ${flippedFen}`);
-          this.worker.postMessage('go depth 12 movetime 420');
-          this.watchdogTimer = setTimeout(() => {
-            if (this.activeRunId === runId && this.phase === 'threat') {
-              this.worker?.postMessage('stop');
-            }
-          }, 700);
+          this.worker.postMessage(`go depth 12 movetime ${probeBudget}`);
           return;
         }
 
+        this.clearTimers();
         this.phase = 'idle';
         this.onUpdateCb?.(this.buildSnapshot(false));
         return;
       }
 
       if (this.phase === 'threat') {
+        this.clearTimers();
         if (bm?.bestMove && this.pendingThreatProbe) {
           this.latestThreatMove = uciToMoveDetail(
             this.pendingThreatProbe.flippedFen,
@@ -409,32 +670,30 @@ export class StockfishWorkerClient {
     const mateInForUser =
       topPv && topPv.mateIn !== null ? topPv.mateIn * sign : null;
 
-    // Strictly suggest Best Move & MultiPV lines ONLY for the User's side (never for Opponent)
     const isUserTurn = turn === this.activeUserColor;
-    const bestUci = isUserTurn ? (this.latestBestMoveUci ?? topPv?.pv[0] ?? null) : null;
+    const elapsedMs = Math.round(performance.now() - this.activeStartTs);
 
-    let bestMove: EngineAnalysisResult['bestMove'] = null;
-    if (isUserTurn && bestUci) {
-      const explained = explainBestMovePurpose(
-        this.activeFen,
-        bestUci,
+    // Zero Flicker While Thinking: withhold bestMove and pvLines until search completes
+    if (isSearching) {
+      return {
+        fen: this.activeFen,
+        userColor: this.activeUserColor,
         turn,
-        topPv?.scoreCp ?? null,
-        topPv?.mateIn ?? null
-      );
-      if (explained) {
-        bestMove = {
-          uci: bestUci,
-          san: explained.san,
-          from: explained.from,
-          to: explained.to,
-          purposes: explained.purposes,
-        };
-      }
+        depth: topPv?.depth ?? 0,
+        elapsedMs,
+        isSearching: true,
+        multiThreaded: this.multiThreaded,
+        evalCpForUser: null,
+        mateInForUser: null,
+        bestMove: null,
+        pureBestMove: null,
+        opponentThreatMove: null,
+        pvLines: [],
+      };
     }
 
-    const pvLines = isUserTurn
-      ? sortedPvs.map((line) => ({
+    const pvLines: EnginePvLine[] = isUserTurn
+      ? sortedPvs.slice(0, 4).map((line) => ({
           multipv: line.multipv,
           depth: line.depth,
           evalCpForUser: line.scoreCp !== null ? line.scoreCp * sign : null,
@@ -444,24 +703,69 @@ export class StockfishWorkerClient {
         }))
       : [];
 
+    // Ensure PV #1 carries authoritative bestmove if info lines lacked PV #1
+    if (isUserTurn && pvLines.length === 0 && this.latestBestMoveUci) {
+      pvLines.push({
+        multipv: 1,
+        depth: topPv?.depth ?? 0,
+        evalCpForUser,
+        mateInForUser,
+        sanLine: uciLineToSan(this.activeFen, [this.latestBestMoveUci], 1),
+        uciLine: [this.latestBestMoveUci],
+      });
+    }
+
+    let pureBestMove: EngineBestMove | null = null;
+    let bestMove: EngineBestMove | null = null;
+
+    if (isUserTurn && pvLines.length > 0) {
+      pureBestMove = buildBestMovePayload(
+        this.activeFen,
+        turn,
+        pvLines[0],
+        'pure_engine',
+        'Pure 3500+ Stockfish 19 PV #1 engine line.'
+      );
+
+      const moveNumber = chess.moveNumber();
+      const humanized = selectHumanizedExpertMove(
+        pvLines,
+        this.activeFen,
+        moveNumber,
+        this.activeUserColor
+      );
+      if (humanized) {
+        bestMove = buildBestMovePayload(
+          this.activeFen,
+          turn,
+          humanized.selectedPv,
+          humanized.strategy,
+          humanized.rationale
+        );
+      } else {
+        bestMove = pureBestMove;
+      }
+    }
+
     return {
       fen: this.activeFen,
       userColor: this.activeUserColor,
       turn,
       depth: topPv?.depth ?? 0,
-      elapsedMs: Math.round(performance.now() - this.activeStartTs),
-      isSearching,
+      elapsedMs,
+      isSearching: false,
       multiThreaded: this.multiThreaded,
       evalCpForUser,
       mateInForUser,
       bestMove,
+      pureBestMove,
       opponentThreatMove: isUserTurn ? this.latestThreatMove : null,
       pvLines,
     };
   }
 
   dispose(): void {
-    this.clearWatchdog();
+    this.clearTimers();
     this.activeRunId++;
     this.phase = 'idle';
     if (this.worker) {

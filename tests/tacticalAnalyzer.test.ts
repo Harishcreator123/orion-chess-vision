@@ -66,4 +66,36 @@ describe('Tactical Threat & Pin Scanner', () => {
     expect(exp?.san).toBe('Ra8#');
     expect(exp?.purposes[0]).toContain('checkmate');
   });
+
+  it('highlights all active enemy attack arrows (uncapped) and flags attacked/hanging/pinned danger squares', () => {
+    // Multiple simultaneous threats against White:
+    // - Black Queen on d5 attacks d2 (pinned to King d1?), a2 pawn, g2 pawn, h5 knight
+    // - Black Rook on e8 attacks e4 knight (pinned to King e1)
+    // - Black Knight on c3 attacks a2, b1, d1 (check), e2 (king-zone), e4, d5
+    // Let's craft a clean legal FEN with 5+ distinct attacks & pins:
+    // Black Re8 pins White Ne4 -> Ke1; Black Bb4 pins White Nc3 -> Qd2; Black Qh4 attacks f2 & h2 & e4; Black Nf3? Wait: White King e1 cannot be in check from multiple illegal moves unless valid.
+    // Valid FEN: White Ke1, Qd2, Re1? No, Re8 pins Ne4 to Ke1; Bb4 pins Nc3 to Qd2; Qg6 attacks g2 (king-zone/pawn) and c2; Nb3 attacks a1 and c1 (king-zone) and d2; a6 pawn attacks b5 White bishop.
+    const fen = '4r1k1/8/6q1/1B6/1b2N3/1nN5/3Q1PPP/R3K2R w KQ - 0 1';
+    const scan = scanTacticalThreats(fen, 'w');
+
+    // Should capture EVERY direct attack (b5, c3, d2, e4, a1, f2/g2 etc.) without a 4-item slice cap
+    expect(scan.directAttacks.length).toBeGreaterThanOrEqual(4);
+    expect(scan.enemyAttackArrows.length).toBeGreaterThanOrEqual(5);
+
+    const arrowPairs = scan.enemyAttackArrows.map((a) => `${a.from}->${a.to}`);
+    expect(arrowPairs).toContain('e8->e4'); // pin attack on Ne4
+    expect(arrowPairs).toContain('b4->c3'); // pin attack on Nc3
+    expect(arrowPairs).toContain('b3->d2'); // knight attack on Qd2
+    expect(arrowPairs).toContain('b3->a1'); // knight attack on Ra1
+    expect(arrowPairs).toContain('g6->g2'); // queen attack on g2 pawn
+
+    const dangerMap = new Map(scan.dangerSquares.map((d) => [d.square, d]));
+    expect(dangerMap.get('e4')?.isPinned).toBe(true);
+    expect(dangerMap.get('e4')?.pinKind).toBe('absolute');
+    expect(dangerMap.get('c3')?.isPinned).toBe(true);
+    expect(dangerMap.get('c3')?.pinKind).toBe('relative');
+    expect(dangerMap.get('a1')?.isAttacked).toBe(true);
+    expect(dangerMap.get('d2')?.isAttacked).toBe(true);
+    expect(scan.incomingVectors.length).toBeGreaterThanOrEqual(5);
+  });
 });

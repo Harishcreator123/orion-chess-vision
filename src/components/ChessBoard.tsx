@@ -2,6 +2,10 @@ import React, { useMemo, useState } from 'react';
 import { Crown } from 'lucide-react';
 import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
 import type { MoveGradeInfo } from '../engine/moveGrading';
+import type {
+  DangerSquareInfo,
+  EnemyAttackArrow,
+} from '../engine/tacticalAnalyzer';
 import {
   BoardEffectsLayer,
   type MoveEffectEvent,
@@ -20,7 +24,8 @@ interface ChessBoardProps {
   userColor: Color;
   lastMove: { from: Square; to: Square; color?: Color } | null;
   persistentArrow: PersistentArrow | null;
-  threatArrow: { from: Square; to: Square } | null;
+  enemyAttackArrows?: EnemyAttackArrow[];
+  dangerSquares?: DangerSquareInfo[];
   moveEffect: MoveEffectEvent | null;
   moveGradeBadge: MoveGradeInfo | null;
   victoryHighlight: {
@@ -60,7 +65,8 @@ function computeArrowGeometry(
   from: Square,
   to: Square,
   userColor: Color,
-  offsetPx = 0
+  offsetPx = 0,
+  options?: { headLen?: number; headHalfW?: number; startTrim?: number; endTrim?: number }
 ): {
   x1: number;
   y1: number;
@@ -85,15 +91,16 @@ function computeArrowGeometry(
   const nx = -uy * offsetPx;
   const ny = ux * offsetPx;
 
-  const startTrim = 22;
-  const headLen = 28;
-  const headHalfW = 16;
+  const startTrim = options?.startTrim ?? 22;
+  const endTrim = options?.endTrim ?? 10;
+  const headLen = options?.headLen ?? 28;
+  const headHalfW = options?.headHalfW ?? 16;
 
   const x1 = cx1 + ux * startTrim + nx;
   const y1 = cy1 + uy * startTrim + ny;
 
-  const tipX = cx2 - ux * 10 + nx;
-  const tipY = cy2 - uy * 10 + ny;
+  const tipX = cx2 - ux * endTrim + nx;
+  const tipY = cy2 - uy * endTrim + ny;
 
   const baseX = tipX - ux * headLen;
   const baseY = tipY - uy * headLen;
@@ -117,7 +124,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   userColor,
   lastMove,
   persistentArrow,
-  threatArrow,
+  enemyAttackArrows = [],
+  dangerSquares = [],
   moveEffect,
   moveGradeBadge,
   victoryHighlight,
@@ -228,27 +236,34 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     }
   }
 
-  const sameArrowEndpoints =
-    persistentArrow &&
-    threatArrow &&
-    persistentArrow.from === threatArrow.from &&
-    persistentArrow.to === threatArrow.to;
+  const dangerSquareMap = useMemo(() => {
+    const map = new Map<Square, DangerSquareInfo>();
+    for (const info of dangerSquares) {
+      map.set(info.square, info);
+    }
+    return map;
+  }, [dangerSquares]);
+
+  const enemyGeoms = useMemo(
+    () =>
+      enemyAttackArrows.map((atk) => ({
+        atk,
+        geom: computeArrowGeometry(atk.from, atk.to, userColor, 0, {
+          headLen: atk.kind === 'piece_attack' ? 22 : 18,
+          headHalfW: atk.kind === 'piece_attack' ? 12 : 10,
+          startTrim: 20,
+          endTrim: 12,
+        }),
+      })),
+    [enemyAttackArrows, userColor]
+  );
 
   const bestGeom = persistentArrow
     ? computeArrowGeometry(
         persistentArrow.from,
         persistentArrow.to,
         userColor,
-        sameArrowEndpoints ? 6 : 0
-      )
-    : null;
-
-  const threatGeom = threatArrow
-    ? computeArrowGeometry(
-        threatArrow.from,
-        threatArrow.to,
-        userColor,
-        sameArrowEndpoints ? -6 : 0
+        0
       )
     : null;
 
@@ -298,6 +313,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
             const isVictoryKing = victoryHighlight?.userKingSquare === sq;
             const isVictoryMatePiece = victoryHighlight?.matingPieceSquare === sq;
+            const dangerInfo = !victoryHighlight ? dangerSquareMap.get(sq) : undefined;
 
             const isBadgeSquare =
               showTopBadge &&
@@ -339,6 +355,31 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                         'radial-gradient(circle, rgba(239,68,68,0.92) 0%, rgba(220,38,38,0.5) 48%, transparent 74%)',
                     }}
                   />
+                )}
+
+                {/* Pulsing Crimson Danger Border & Red Tint on Attacked / Hanging / Pinned User Pieces */}
+                {dangerInfo && !isCheckedKing && (
+                  <div
+                    className="animate-danger-pulse pointer-events-none absolute inset-[2%] z-5 rounded-[4px] border-[2.5px] border-[#EF4444]"
+                    style={{
+                      backgroundColor:
+                        dangerInfo.severity === 'critical'
+                          ? 'rgba(220, 38, 38, 0.34)'
+                          : 'rgba(239, 68, 68, 0.24)',
+                    }}
+                  />
+                )}
+                {dangerInfo && (dangerInfo.isPinned || dangerInfo.isHanging) && (
+                  <span
+                    className="pointer-events-none absolute bottom-0.5 left-0.5 z-25 rounded bg-[#DC2626]/95 px-1 py-[1px] text-[8px] leading-none font-extrabold tracking-tight text-white shadow"
+                    title={
+                      dangerInfo.isPinned
+                        ? `${dangerInfo.pinKind === 'absolute' ? 'Absolute' : 'Relative'} pin`
+                        : 'Hanging piece under attack'
+                    }
+                  >
+                    {dangerInfo.isPinned ? 'PIN' : 'HANG'}
+                  </span>
                 )}
 
                 {/* Victory Spotlight Ring & Crown Glow on User King & Checkmating Piece */}
@@ -483,31 +524,43 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               <stop offset="100%" stopColor="#38bdf8" />
             </linearGradient>
             <linearGradient id="arrow-threat-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#fb923c" />
-              <stop offset="100%" stopColor="#ef4444" />
+              <stop offset="0%" stopColor="#EF4444" />
+              <stop offset="100%" stopColor="#DC2626" />
             </linearGradient>
             <filter id="arrow-shadow" x="-20%" y="-20%" width="140%" height="140%">
               <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#000000" floodOpacity="0.45" />
+            </filter>
+            <filter id="arrow-danger-glow" x="-25%" y="-25%" width="150%" height="150%">
+              <feDropShadow dx="0" dy="0" stdDeviation="3.5" floodColor="#DC2626" floodOpacity="0.55" />
             </filter>
             <filter id="arrow-active-glow" x="-30%" y="-30%" width="160%" height="160%">
               <feDropShadow dx="0" dy="0" stdDeviation="5" floodColor="#22d3ee" floodOpacity="0.6" />
             </filter>
           </defs>
 
-          {threatGeom && !victoryHighlight && (
-            <g opacity="0.82" filter="url(#arrow-shadow)">
-              <line
-                x1={threatGeom.x1}
-                y1={threatGeom.y1}
-                x2={threatGeom.x2}
-                y2={threatGeom.y2}
-                stroke="url(#arrow-threat-grad)"
-                strokeWidth="12"
-                strokeLinecap="round"
-              />
-              <polygon points={threatGeom.headPoints} fill="#ef4444" />
-            </g>
-          )}
+          {!victoryHighlight &&
+            enemyGeoms.map(({ atk, geom }, idx) => (
+              <g
+                key={`${atk.from}-${atk.to}-${idx}`}
+                opacity={atk.kind === 'piece_attack' ? 0.88 : 0.64}
+                filter="url(#arrow-danger-glow)"
+              >
+                <line
+                  x1={geom.x1}
+                  y1={geom.y1}
+                  x2={geom.x2}
+                  y2={geom.y2}
+                  stroke="url(#arrow-threat-grad)"
+                  strokeWidth={atk.kind === 'piece_attack' ? 9.5 : 7}
+                  strokeDasharray={atk.kind === 'king_zone' ? '10 7' : undefined}
+                  strokeLinecap="round"
+                />
+                <polygon
+                  points={geom.headPoints}
+                  fill={atk.kind === 'piece_attack' ? '#DC2626' : '#EF4444'}
+                />
+              </g>
+            ))}
 
           {bestGeom && persistentArrow && !victoryHighlight && (
             <g

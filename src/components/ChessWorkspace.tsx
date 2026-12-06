@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Camera,
-  CameraOff,
   Crown,
   Flag,
-  Lock,
   LogOut,
+  Redo2,
   RotateCcw,
   Shield,
   Sparkles,
@@ -23,12 +21,12 @@ import {
 import {
   StockfishWorkerClient,
   type EngineAnalysisResult,
+  type EnginePlaystyleMode,
 } from '../engine/stockfishService';
 import { scanTacticalThreats } from '../engine/tacticalAnalyzer';
 import type { MoveEffectEvent } from './BoardEffectsLayer';
 import { ChessBoard, type PersistentArrow } from './ChessBoard';
 import { TacticalSidebar } from './TacticalSidebar';
-import { CameraHudWidget } from './CameraHudWidget';
 import type { SmokeReactiveTone } from './SmokeBackdrop';
 
 interface ChessWorkspaceProps {
@@ -36,6 +34,12 @@ interface ChessWorkspaceProps {
   onBackToBossDashboard?: () => void;
   onReactiveSmokeTone?: (tone: SmokeReactiveTone) => void;
   onSignOut: () => Promise<void>;
+}
+
+interface HistorySnapshot {
+  fen: string;
+  move: Move | null;
+  grade: MoveGradeInfo | null;
 }
 
 const INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -62,39 +66,75 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   onSignOut,
 }) => {
   const [userColor, setUserColor] = useState<Color>('w');
-  const [fen, setFen] = useState<string>(INITIAL_FEN);
-  const [prevFen, setPrevFen] = useState<string | null>(null);
-  const [moveHistory, setMoveHistory] = useState<Move[]>([]);
-  const [lastMove, setLastMove] = useState<{
-    from: Square;
-    to: Square;
-    color: Color;
-    piece: PieceSymbol;
-  } | null>(null);
+  const [fenHistory, setFenHistory] = useState<HistorySnapshot[]>([
+    { fen: INITIAL_FEN, move: null, grade: null },
+  ]);
+  const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [engineResult, setEngineResult] = useState<EngineAnalysisResult | null>(null);
+  const [playstyleMode, setPlaystyleMode] = useState<EnginePlaystyleMode>('humanized');
 
-  // Persistent arrow + target square cursor state (never clears until opponent moves next)
+  // Single locked recommendation arrow + target square cursor
   const [persistentArrow, setPersistentArrow] = useState<
     (PersistentArrow & { forFen: string }) | null
   >(null);
 
-  // User move grading + GPU canvas effects
-  const [userMoveGrades, setUserMoveGrades] = useState<MoveGradeInfo[]>([]);
   const [moveEffect, setMoveEffect] = useState<MoveEffectEvent | null>(null);
   const [victoryReason, setVictoryReason] = useState<'checkmate' | 'resignation' | null>(
     null
   );
 
-  const [isCameraActive, setIsCameraActive] = useState(false);
-  const [cameraEnableSignal, setCameraEnableSignal] = useState(0);
-
   const engineRef = useRef<StockfishWorkerClient | null>(null);
   const effectCounterRef = useRef(0);
   const preMoveAnalysisRef = useRef<EngineAnalysisResult | null>(null);
   const smokeDecayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const currentSnap = fenHistory[fenHistory.length - 1];
+  const fen = currentSnap.fen;
+  const prevFen = fenHistory.length >= 2 ? fenHistory[fenHistory.length - 2].fen : null;
+  const lastMove = useMemo(
+    () =>
+      currentSnap.move
+        ? {
+            from: currentSnap.move.from,
+            to: currentSnap.move.to,
+            color: currentSnap.move.color,
+            piece: currentSnap.move.piece,
+          }
+        : null,
+    [currentSnap.move]
+  );
+
+  const moveHistory = useMemo(
+    () =>
+      fenHistory
+        .slice(1)
+        .map((s) => s.move)
+        .filter((m): m is Move => m !== null),
+    [fenHistory]
+  );
+
+  const fullTimelineMoves = useMemo(
+    () =>
+      [...fenHistory.slice(1), ...redoStack]
+        .map((s) => s.move)
+        .filter((m): m is Move => m !== null),
+    [fenHistory, redoStack]
+  );
+
+  const userMoveGrades = useMemo(
+    () =>
+      fenHistory
+        .map((s) => s.grade)
+        .filter((g): g is MoveGradeInfo => g !== null),
+    [fenHistory]
+  );
+
+  const activePly = fenHistory.length - 1;
+  const canUndo = fenHistory.length > 1;
+  const canRedo = redoStack.length > 0;
 
   const triggerSmokeTone = useCallback(
     (tone: SmokeReactiveTone, persist = false) => {
@@ -146,17 +186,23 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     };
   }, []);
 
-  // Automatically trigger 3500+ Elo Stockfish analysis on every position change
+  // Automatically trigger silent <5s Stockfish MultiPV 4 analysis on every position change
   useEffect(() => {
     const client = engineRef.current;
     if (!client) return;
     let active = true;
 
+    const turnNow = new Chess(fen).turn();
+    if (turnNow === userColor) {
+      // Zero Flicker While Thinking: clear prior arrow immediately when analyzing user turn
+      setPersistentArrow(null);
+    }
+
     void client
       .analyzePosition(fen, userColor, (snapshot) => {
         if (!active) return;
         setEngineResult(snapshot);
-        if (snapshot.turn === userColor && snapshot.bestMove) {
+        if (!snapshot.isSearching && snapshot.turn === userColor && snapshot.bestMove) {
           preMoveAnalysisRef.current = snapshot;
         }
       })
@@ -173,34 +219,45 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     };
   }, [fen, userColor]);
 
-  // Keep persistent arrow & target cursor locked until opponent makes their next move
+  // Resolve active move recommendation (Expert Humanized vs Pure 3500+ Engine) only once search finishes
+  const activeBestMove = useMemo(() => {
+    if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) {
+      return null;
+    }
+    if (engineResult.turn !== userColor) return null;
+    return playstyleMode === 'pure'
+      ? (engineResult.pureBestMove ?? engineResult.bestMove)
+      : engineResult.bestMove;
+  }, [engineResult, fen, playstyleMode, userColor]);
+
+  // Lock in 1 single directional arrow & target reticle once silent Stockfish search finishes
   useEffect(() => {
-    if (!engineResult || engineResult.fen !== fen) return;
-    if (engineResult.turn === userColor && engineResult.bestMove) {
+    if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) return;
+    if (engineResult.turn === userColor && activeBestMove) {
       setPersistentArrow({
-        from: engineResult.bestMove.from,
-        to: engineResult.bestMove.to,
-        san: engineResult.bestMove.san,
+        from: activeBestMove.from,
+        to: activeBestMove.to,
+        san: activeBestMove.san,
         phase: 'active',
         forFen: fen,
       });
     }
-  }, [engineResult, fen, userColor]);
+  }, [activeBestMove, engineResult, fen, userColor]);
 
   // Refine pending move grade once post-move Stockfish evaluation finishes
   useEffect(() => {
     if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) return;
-    setUserMoveGrades((prev) => {
+    setFenHistory((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      if (last.finalized) return prev;
+      if (!last.grade || last.grade.finalized || last.fen !== fen) return prev;
 
       const updated = finalizeMoveGradeFromPostEval(
-        last,
+        last.grade,
         engineResult.evalCpForUser,
         engineResult.mateInForUser
       );
-      if (updated === last) return prev;
+      if (updated === last.grade) return prev;
 
       if (isTopTierGrade(updated.grade)) {
         effectCounterRef.current++;
@@ -217,12 +274,12 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         }
       }
 
-      return [...prev.slice(0, -1), updated];
+      return [...prev.slice(0, -1), { ...last, grade: updated }];
     });
   }, [engineResult, fen, triggerSmokeTone, userColor, victoryReason]);
 
-  // Execute chronological sequential move (strictly NO undo/redo/takeback)
-  const applySequentialMove = useCallback(
+  // Execute move and clear redoStack on new branch
+  const applyMove = useCallback(
     (from: Square, to: Square, promotion?: PieceSymbol): boolean => {
       if (victoryReason) return false;
       try {
@@ -232,8 +289,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         const isUserMove = move.color === userColor;
         const userDeliveredMate = isUserMove && chess.isCheckmate();
 
+        let gradeInfo: MoveGradeInfo | null = null;
+
         if (isUserMove) {
-          // Lock the current directional arrow & cursor in "Awaiting Opponent's Next Move" state
           setPersistentArrow((prev) =>
             prev
               ? { ...prev, phase: 'locked' }
@@ -246,12 +304,11 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 }
           );
 
-          // Evaluate move against pre-move Stockfish MultiPV lines
           const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
           const movedPiece = move.promotion ?? move.piece;
           const preAnalysis =
             preMoveAnalysisRef.current?.fen === fen ? preMoveAnalysisRef.current : null;
-          const gradeInfo = evaluateUserMoveFromPreAnalysis({
+          gradeInfo = evaluateUserMoveFromPreAnalysis({
             moveNumber: Math.floor(moveHistory.length / 2) + 1,
             piece: movedPiece,
             uci,
@@ -262,7 +319,6 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
             isCheckmate: userDeliveredMate,
           });
 
-          setUserMoveGrades((prev) => [...prev, gradeInfo]);
           effectCounterRef.current++;
           setMoveEffect({
             id: effectCounterRef.current,
@@ -279,17 +335,13 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           } else {
             triggerSmokeTone(isTopTierGrade(gradeInfo.grade) ? 'great' : 'move');
           }
+        } else {
+          // Opponent just moved -> clear prior arrow immediately before user-turn silent analysis
+          setPersistentArrow(null);
         }
 
-        setPrevFen(fen);
-        setFen(nextFen);
-        setMoveHistory((prev) => [...prev, move]);
-        setLastMove({
-          from: move.from,
-          to: move.to,
-          color: move.color,
-          piece: move.piece,
-        });
+        setFenHistory((prev) => [...prev, { fen: nextFen, move, grade: gradeInfo }]);
+        setRedoStack([]);
         return true;
       } catch {
         return false;
@@ -298,14 +350,103 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     [fen, moveHistory.length, triggerSmokeTone, userColor, victoryReason]
   );
 
+  const handleUndo = useCallback(() => {
+    if (fenHistory.length <= 1) return;
+    const popped = fenHistory[fenHistory.length - 1];
+    const nextHistory = fenHistory.slice(0, -1);
+    setFenHistory(nextHistory);
+    setRedoStack((prev) => [popped, ...prev]);
+    setPersistentArrow(null);
+    setMoveEffect(null);
+    setVictoryReason(null);
+    preMoveAnalysisRef.current = null;
+    triggerSmokeTone('idle', true);
+  }, [fenHistory, triggerSmokeTone]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const [nextSnap, ...restRedo] = redoStack;
+    setFenHistory((prev) => [...prev, nextSnap]);
+    setRedoStack(restRedo);
+    setPersistentArrow(null);
+    setMoveEffect(null);
+    preMoveAnalysisRef.current = null;
+
+    const nextChess = new Chess(nextSnap.fen);
+    if (nextChess.isCheckmate() && nextSnap.move?.color === userColor) {
+      setVictoryReason('checkmate');
+      triggerSmokeTone('victory', true);
+    } else {
+      setVictoryReason(null);
+      triggerSmokeTone('idle', true);
+    }
+  }, [redoStack, triggerSmokeTone, userColor]);
+
+  const handleJumpToPly = useCallback(
+    (targetPly: number) => {
+      const full = [...fenHistory, ...redoStack];
+      const clamped = Math.max(0, Math.min(full.length - 1, targetPly));
+      const nextHistory = full.slice(0, clamped + 1);
+      const nextRedo = full.slice(clamped + 1);
+      const targetSnap = nextHistory[nextHistory.length - 1];
+
+      setFenHistory(nextHistory);
+      setRedoStack(nextRedo);
+      setPersistentArrow(null);
+      setMoveEffect(null);
+      preMoveAnalysisRef.current = null;
+
+      const targetChess = new Chess(targetSnap.fen);
+      if (targetChess.isCheckmate() && targetSnap.move?.color === userColor) {
+        setVictoryReason('checkmate');
+        triggerSmokeTone('victory', true);
+      } else {
+        setVictoryReason(null);
+        triggerSmokeTone('idle', true);
+      }
+    },
+    [fenHistory, redoStack, triggerSmokeTone, userColor]
+  );
+
+  // Ctrl+Z / Ctrl+Y keyboard shortcuts for Undo / Redo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (canUndo) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))
+      ) {
+        if (canRedo) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canRedo, canUndo, handleRedo, handleUndo]);
+
   function startNewMatch(nextColor: Color): void {
     setUserColor(nextColor);
-    setFen(INITIAL_FEN);
-    setPrevFen(null);
-    setMoveHistory([]);
-    setLastMove(null);
+    setFenHistory([{ fen: INITIAL_FEN, move: null, grade: null }]);
+    setRedoStack([]);
     setPersistentArrow(null);
-    setUserMoveGrades([]);
     setMoveEffect(null);
     setVictoryReason(null);
     preMoveAnalysisRef.current = null;
@@ -319,9 +460,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
 
   const chess = useMemo(() => new Chess(fen), [fen]);
   const currentTurn = chess.turn();
-  const matchInProgress = moveHistory.length > 0;
+  const matchInProgress = fenHistory.length > 1;
 
-  // Deterministic chess.js Tactical Pin, Fork, Attack & Discovered Threat Scanner
+  // Deterministic chess.js Tactical Pin, Fork, Discovered Threat & All-Enemy-Attack Scanner
   const tacticalScan = useMemo(
     () =>
       scanTacticalThreats(fen, userColor, {
@@ -331,14 +472,6 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       }),
     [engineResult?.opponentThreatMove, fen, lastMove, prevFen, userColor]
   );
-
-  const threatArrow =
-    currentTurn === userColor && engineResult?.opponentThreatMove
-      ? {
-          from: engineResult.opponentThreatMove.from,
-          to: engineResult.opponentThreatMove.to,
-        }
-      : null;
 
   const latestMoveGrade =
     userMoveGrades.length > 0 ? userMoveGrades[userMoveGrades.length - 1] : null;
@@ -372,7 +505,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 <Shield className="h-4 w-4" />
               </div>
               <span className="text-sm font-bold tracking-tight text-white">
-                O.R.I.O.N. Chess Vision
+                O.R.I.O.N. Chess Tactical Vision
               </span>
             </div>
 
@@ -400,7 +533,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 onClick={() => startNewMatch('w')}
                 title={
                   matchInProgress
-                    ? 'Start a New Match to switch sides'
+                    ? 'Start a New Match or Undo to start to switch sides'
                     : 'Play as White (Bottom)'
                 }
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
@@ -417,7 +550,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 onClick={() => startNewMatch('b')}
                 title={
                   matchInProgress
-                    ? 'Start a New Match to switch sides'
+                    ? 'Start a New Match or Undo to start to switch sides'
                     : 'Play as Black (Bottom)'
                 }
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
@@ -430,18 +563,29 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
               </button>
             </div>
 
-            {/* Explicitly Disabled Undo/Takeback Indicator */}
-            <button
-              type="button"
-              disabled
-              aria-disabled="true"
-              title="Strict sequential mode: Undo / Redo / Takebacks are permanently disabled during active matches."
-              className="inline-flex cursor-not-allowed items-center gap-1 rounded-xl border border-white/10 bg-slate-900/50 px-2.5 py-1.5 text-xs text-slate-500 opacity-65"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-              <Lock className="h-3 w-3 text-amber-400/80" />
-              No Redo
-            </button>
+            {/* Full Undo & Redo Controls */}
+            <div className="flex items-center gap-1 rounded-xl border border-white/12 bg-slate-900/75 p-0.5">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={handleUndo}
+                title="Undo last move (Ctrl+Z)"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Undo2 className="h-3.5 w-3.5 text-cyan-300" />
+                Undo
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={handleRedo}
+                title="Redo move (Ctrl+Y)"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Redo2 className="h-3.5 w-3.5 text-emerald-300" />
+                Redo
+              </button>
+            </div>
 
             {matchInProgress && !victoryReason && !chess.isGameOver() && (
               <button
@@ -462,29 +606,6 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
             >
               <RotateCcw className="h-3.5 w-3.5" />
               New Match
-            </button>
-
-            {/* Prominent Enable Camera Button */}
-            <button
-              type="button"
-              onClick={() => setCameraEnableSignal((c) => c + 1)}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold shadow transition ${
-                isCameraActive
-                  ? 'border border-cyan-400/45 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30'
-                  : 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 hover:brightness-110'
-              }`}
-            >
-              {isCameraActive ? (
-                <>
-                  <Camera className="h-3.5 w-3.5" />
-                  Recalibrate Camera
-                </>
-              ) : (
-                <>
-                  <CameraOff className="h-3.5 w-3.5" />
-                  Enable Camera
-                </>
-              )}
             </button>
 
             {onBackToBossDashboard && (
@@ -532,8 +653,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 Best Move
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-4 rounded-full bg-gradient-to-r from-orange-400 to-rose-500" />
-                Opponent Threat
+                <span className="h-2 w-4 rounded-full bg-gradient-to-r from-[#EF4444] to-[#DC2626]" />
+                Enemy Attack
               </span>
             </div>
           </div>
@@ -545,12 +666,13 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
               userColor={userColor}
               lastMove={lastMove}
               persistentArrow={persistentArrow}
-              threatArrow={threatArrow}
+              enemyAttackArrows={tacticalScan.enemyAttackArrows}
+              dangerSquares={tacticalScan.dangerSquares}
               moveEffect={moveEffect}
               moveGradeBadge={latestMoveGrade}
               victoryHighlight={victoryHighlight}
               disabled={Boolean(victoryReason)}
-              onMove={applySequentialMove}
+              onMove={applyMove}
             />
 
             {/* Full-Board Glassmorphic Victory Celebration Banner */}
@@ -628,23 +750,24 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           </div>
         </section>
 
-        {/* Mobile/Tablet (< 1024px) Docked Live Vision Card; Desktop (>= 1024px) Corner HUD */}
-        <CameraHudWidget
-          fen={fen}
-          userColor={userColor}
-          isCameraActive={isCameraActive}
-          onCameraActiveChange={setIsCameraActive}
-          onDetectedMove={applySequentialMove}
-          enableSignal={cameraEnableSignal}
-        />
-
         {/* 3/10 (30%) Tactical Intelligence Sidebar */}
         <div className="w-full lg:h-[calc(100vh-5.75rem)] lg:w-[30%]">
           <TacticalSidebar
             userColor={userColor}
             turn={currentTurn}
-            moveHistory={moveHistory}
+            fullTimelineMoves={fullTimelineMoves}
+            activePly={activePly}
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onJumpToPly={handleJumpToPly}
             engineResult={engineResult}
+            activeBestMove={activeBestMove}
+            playstyleMode={playstyleMode}
+            onTogglePlaystyle={() =>
+              setPlaystyleMode((m) => (m === 'humanized' ? 'pure' : 'humanized'))
+            }
             persistentArrow={persistentArrow}
             latestMoveGrade={latestMoveGrade}
             greatOrBestCount={greatOrBestCount}

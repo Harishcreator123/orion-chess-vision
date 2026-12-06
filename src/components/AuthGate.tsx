@@ -47,7 +47,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ notice, onAuthenticated }) =
             O.R.I.O.N. Chess Vision
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Real-Time Camera Tactical Analysis • Stockfish 19 (3500+ Elo)
+            Real-Time Tactical Analysis • Stockfish 19 (3500+ Elo)
           </p>
         </div>
 

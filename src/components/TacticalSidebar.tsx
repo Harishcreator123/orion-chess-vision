@@ -3,19 +3,25 @@ import {
   Activity,
   AlertTriangle,
   Award,
+  Brain,
   CheckCircle2,
   Cpu,
   Crosshair,
   Eye,
-  Lock,
+  Redo2,
   ShieldAlert,
   Sparkles,
   Swords,
+  Undo2,
   Zap,
 } from 'lucide-react';
 import type { Color, Move } from 'chess.js';
 import type { MoveGradeInfo } from '../engine/moveGrading';
-import type { EngineAnalysisResult } from '../engine/stockfishService';
+import type {
+  EngineAnalysisResult,
+  EngineBestMove,
+  EnginePlaystyleMode,
+} from '../engine/stockfishService';
 import type { TacticalScanResult } from '../engine/tacticalAnalyzer';
 import { formatEvalLabel } from '../engine/uciParser';
 import type { PersistentArrow } from './ChessBoard';
@@ -23,8 +29,17 @@ import type { PersistentArrow } from './ChessBoard';
 interface TacticalSidebarProps {
   userColor: Color;
   turn: Color;
-  moveHistory: Move[];
+  fullTimelineMoves: Move[];
+  activePly: number;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onJumpToPly: (ply: number) => void;
   engineResult: EngineAnalysisResult | null;
+  activeBestMove: EngineBestMove | null;
+  playstyleMode: EnginePlaystyleMode;
+  onTogglePlaystyle: () => void;
   persistentArrow: PersistentArrow | null;
   latestMoveGrade: MoveGradeInfo | null;
   greatOrBestCount: number;
@@ -46,8 +61,17 @@ function evalToBarPercent(cp: number | null, mateIn: number | null): number {
 export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
   userColor,
   turn,
-  moveHistory,
+  fullTimelineMoves,
+  activePly,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  onJumpToPly,
   engineResult,
+  activeBestMove,
+  playstyleMode,
+  onTogglePlaystyle,
   persistentArrow,
   latestMoveGrade,
   greatOrBestCount,
@@ -56,10 +80,14 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
   engineError,
 }) => {
   const isUserTurn = turn === userColor;
-  const evalLabel = engineResult
+  const isDeepSearching = isUserTurn && Boolean(engineResult?.isSearching);
+
+  const evalLabel = engineResult && !engineResult.isSearching
     ? formatEvalLabel(engineResult.evalCpForUser, engineResult.mateInForUser)
-    : '0.00';
-  const barPct = engineResult
+    : isDeepSearching
+      ? '…'
+      : '0.00';
+  const barPct = engineResult && !engineResult.isSearching
     ? evalToBarPercent(engineResult.evalCpForUser, engineResult.mateInForUser)
     : 50;
 
@@ -69,14 +97,24 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
     tacticalScan.directAttacks.length +
     tacticalScan.discoveredThreats.length;
 
-  const movePairs: Array<{ moveNum: number; white?: Move; black?: Move }> = [];
-  for (let i = 0; i < moveHistory.length; i += 2) {
+  const movePairs: Array<{
+    moveNum: number;
+    white?: { move: Move; ply: number };
+    black?: { move: Move; ply: number };
+  }> = [];
+  for (let i = 0; i < fullTimelineMoves.length; i += 2) {
     movePairs.push({
       moveNum: i / 2 + 1,
-      white: moveHistory[i],
-      black: moveHistory[i + 1],
+      white: fullTimelineMoves[i] ? { move: fullTimelineMoves[i], ply: i + 1 } : undefined,
+      black: fullTimelineMoves[i + 1]
+        ? { move: fullTimelineMoves[i + 1], ply: i + 2 }
+        : undefined,
     });
   }
+
+  const analysisPct = engineResult?.isSearching
+    ? Math.min(96, Math.max(10, Math.round((engineResult.elapsedMs / 4200) * 100)))
+    : 100;
 
   return (
     <aside className="glass-panel flex h-full flex-col overflow-hidden rounded-2xl">
@@ -92,7 +130,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 Tactical Intelligence
               </h2>
               <p className="text-[11px] text-slate-400">
-                Stockfish 19 WASM • Skill 20 • 3500+ Elo
+                Stockfish 19 WASM • MultiPV 4 • &lt;5s Budget
               </p>
             </div>
           </div>
@@ -195,19 +233,36 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
           </section>
         )}
 
-        {/* Section 1: Best Move & Purpose (User Side Only — Never Suggests Opponent Moves) */}
+        {/* Section 1: Best Move & Purpose (User Side Only — Silent <5s MultiPV 4 + Playstyle Toggle) */}
         <section className="glass-subcard rounded-xl p-3.5">
-          <div className="mb-2 flex items-center justify-between">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-emerald-300 uppercase">
               <Sparkles className="h-3.5 w-3.5" />
               {isUserTurn ? 'Best Move & Purpose' : "Awaiting Opponent's Move"}
             </div>
-            {isUserTurn && engineResult?.isSearching && (
-              <span className="inline-flex items-center gap-1 text-[11px] text-cyan-300">
-                <Activity className="h-3 w-3" />
-                Deepening (≤10s)
-              </span>
-            )}
+
+            <button
+              type="button"
+              onClick={onTogglePlaystyle}
+              title="Toggle between Expert Humanized (Anti-Pattern) multi-PV selector and Pure 3500+ Engine PV #1"
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
+                playstyleMode === 'humanized'
+                  ? 'border-violet-400/45 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
+                  : 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+              }`}
+            >
+              {playstyleMode === 'humanized' ? (
+                <>
+                  <Brain className="h-3 w-3 text-cyan-300" />
+                  Expert Humanized (Anti-Pattern)
+                </>
+              ) : (
+                <>
+                  <Cpu className="h-3 w-3 text-emerald-300" />
+                  Pure 3500+ Engine
+                </>
+              )}
+            </button>
           </div>
 
           {!isUserTurn ? (
@@ -217,7 +272,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                   Awaiting Opponent&apos;s Move
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
-                  Engine recommendations are strictly reserved for your side. Stockfish 19 will compute your next optimal move immediately once the opponent plays.
+                  Engine recommendations are strictly reserved for your side. Stockfish 19 will run silent MultiPV 4 analysis once the opponent plays.
                 </p>
               </div>
               {persistentArrow && persistentArrow.phase === 'locked' && (
@@ -237,30 +292,60 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
             </p>
           ) : tacticalScan.isCheckmate ? (
             <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-xs font-medium text-amber-200">
-              Checkmate on board. Start a new match to continue.
+              Checkmate on board. Start a new match or Undo to continue.
             </div>
           ) : tacticalScan.isStalemate || tacticalScan.isDraw ? (
             <div className="rounded-lg border border-slate-500/30 bg-slate-700/20 p-2.5 text-xs font-medium text-slate-200">
               Game drawn ({tacticalScan.isStalemate ? 'Stalemate' : 'Draw rule'}).
             </div>
-          ) : engineResult?.bestMove ? (
+          ) : isDeepSearching ? (
+            <div className="space-y-2.5 rounded-lg border border-cyan-400/30 bg-slate-950/65 p-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-200">
+                  <Activity className="h-3.5 w-3.5 animate-pulse text-emerald-300" />
+                  Deep Analysis Running...
+                </span>
+                <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                  D{engineResult?.depth ?? 0} •{' '}
+                  {((engineResult?.elapsedMs ?? 0) / 1000).toFixed(1)}s
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-400 transition-all duration-150"
+                  style={{ width: `${analysisPct}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Silent MultiPV 4 evaluation (&lt;5s). Locking 1 optimal arrow on completion…
+              </p>
+            </div>
+          ) : activeBestMove ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2">
                 <div className="flex items-baseline gap-2.5">
                   <span className="font-mono text-xl font-bold text-white">
-                    {engineResult.bestMove.san}
+                    {activeBestMove.san}
                   </span>
                   <span className="font-mono text-xs text-emerald-300">
-                    {engineResult.bestMove.from} → {engineResult.bestMove.to}
+                    {activeBestMove.from} → {activeBestMove.to}
                   </span>
                 </div>
                 <span className="rounded-md bg-emerald-400/15 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-emerald-200 uppercase">
-                  Play Move
+                  {activeBestMove.chosenMultiPv && activeBestMove.chosenMultiPv > 1
+                    ? `PV #${activeBestMove.chosenMultiPv}`
+                    : 'Locked'}
                 </span>
               </div>
 
+              {activeBestMove.rationale && (
+                <div className="rounded-md border border-white/10 bg-slate-950/45 px-2.5 py-1.5 text-[11px] text-cyan-200/90">
+                  {activeBestMove.rationale}
+                </div>
+              )}
+
               <ul className="space-y-1.5">
-                {engineResult.bestMove.purposes.map((reason, idx) => (
+                {activeBestMove.purposes.map((reason, idx) => (
                   <li
                     key={idx}
                     className="flex items-start gap-2 text-xs leading-relaxed text-slate-200"
@@ -271,25 +356,34 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 ))}
               </ul>
 
-              {engineResult.pvLines.length > 0 && (
+              {engineResult && engineResult.pvLines.length > 0 && (
                 <div className="space-y-1 border-t border-white/10 pt-2">
                   <div className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                    MultiPV Top Engine Lines
+                    MultiPV 4 Engine Lines
                   </div>
-                  {engineResult.pvLines.map((pv) => (
-                    <div
-                      key={pv.multipv}
-                      className="flex items-center justify-between gap-2 rounded bg-slate-950/55 px-2 py-1 text-[11px]"
-                    >
-                      <span className="truncate font-mono text-slate-300">
-                        <span className="mr-1.5 text-slate-500">#{pv.multipv}</span>
-                        {pv.sanLine.join(' ')}
-                      </span>
-                      <span className="shrink-0 font-mono font-semibold text-cyan-300 tabular-nums">
-                        {formatEvalLabel(pv.evalCpForUser, pv.mateInForUser)}
-                      </span>
-                    </div>
-                  ))}
+                  {engineResult.pvLines.map((pv) => {
+                    const isSelectedLine =
+                      activeBestMove.chosenMultiPv === pv.multipv ||
+                      (!activeBestMove.chosenMultiPv && pv.multipv === 1);
+                    return (
+                      <div
+                        key={pv.multipv}
+                        className={`flex items-center justify-between gap-2 rounded px-2 py-1 text-[11px] ${
+                          isSelectedLine
+                            ? 'border border-cyan-400/35 bg-cyan-500/12'
+                            : 'bg-slate-950/55'
+                        }`}
+                      >
+                        <span className="truncate font-mono text-slate-300">
+                          <span className="mr-1.5 text-slate-500">#{pv.multipv}</span>
+                          {pv.sanLine.join(' ')}
+                        </span>
+                        <span className="shrink-0 font-mono font-semibold text-cyan-300 tabular-nums">
+                          {formatEvalLabel(pv.evalCpForUser, pv.mateInForUser)}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -298,36 +392,36 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
           )}
         </section>
 
-        {/* Section 2: Opponent Threat & Pin Scanner */}
+        {/* Section 2: Opponent Threat & Red Attack Scanner */}
         <section className="glass-subcard rounded-xl p-3.5">
           <div className="mb-2.5 flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-amber-300 uppercase">
-              <ShieldAlert className="h-3.5 w-3.5" />
-              Opponent Threat &amp; Pin Scanner
+            <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-red-300 uppercase">
+              <ShieldAlert className="h-3.5 w-3.5 text-[#EF4444]" />
+              Enemy Attacks &amp; Pins
             </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                totalThreatCount > 0 || tacticalScan.inCheck
-                  ? 'bg-rose-500/20 text-rose-300'
+                totalThreatCount > 0 || tacticalScan.inCheck || tacticalScan.enemyAttackArrows.length > 0
+                  ? 'bg-red-500/20 text-red-300 ring-1 ring-red-500/40'
                   : 'bg-emerald-500/15 text-emerald-300'
               }`}
             >
               {tacticalScan.inCheck
                 ? 'CHECK!'
-                : totalThreatCount > 0
-                  ? `${totalThreatCount} Alert${totalThreatCount === 1 ? '' : 's'}`
+                : totalThreatCount > 0 || tacticalScan.enemyAttackArrows.length > 0
+                  ? `${Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length)} Alert${Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length) === 1 ? '' : 's'}`
                   : 'Clear'}
             </span>
           </div>
 
           <div className="space-y-2">
             {tacticalScan.inCheck && (
-              <div className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-500/20 p-2.5 text-xs text-rose-100">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+              <div className="flex items-start gap-2 rounded-lg border border-red-500/60 bg-red-500/20 p-2.5 text-xs text-red-100">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
                 <div>
                   <div className="font-semibold">King Under Direct Check!</div>
-                  <div className="text-[11px] text-rose-200">
-                    You must resolve the check immediately before any other plan.
+                  <div className="text-[11px] text-red-200">
+                    Resolve the check immediately before executing any other plan.
                   </div>
                 </div>
               </div>
@@ -339,12 +433,12 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 key={`pin-${idx}`}
                 className={`rounded-lg border p-2.5 text-xs ${
                   pin.kind === 'absolute'
-                    ? 'border-rose-500/40 bg-rose-500/12 text-rose-100'
-                    : 'border-amber-500/35 bg-amber-500/10 text-amber-100'
+                    ? 'border-red-500/50 bg-red-500/15 text-red-100'
+                    : 'border-rose-500/40 bg-rose-500/12 text-rose-100'
                 }`}
               >
                 <div className="mb-0.5 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold tracking-wide uppercase">
+                  <span className="text-[10px] font-semibold tracking-wide text-red-300 uppercase">
                     {pin.kind === 'absolute' ? 'Absolute Pin (King)' : 'Relative Pin'}
                   </span>
                   <span className="font-mono text-[11px] opacity-85">
@@ -359,9 +453,9 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
             {tacticalScan.forks.map((fork, idx) => (
               <div
                 key={`fork-${idx}`}
-                className="rounded-lg border border-rose-500/45 bg-rose-500/15 p-2.5 text-xs text-rose-100"
+                className="rounded-lg border border-red-500/50 bg-red-500/15 p-2.5 text-xs text-red-100"
               >
-                <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-rose-300 uppercase">
+                <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-bold tracking-wide text-red-300 uppercase">
                   <Swords className="h-3.5 w-3.5" />
                   Double Attack / Fork ({fork.forkerSquare})
                 </div>
@@ -369,21 +463,22 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               </div>
             ))}
 
-            {/* Direct Attacks */}
+            {/* All Attacked User Pieces */}
             {tacticalScan.directAttacks.map((atk, idx) => (
               <div
                 key={`atk-${idx}`}
                 className={`rounded-lg border p-2.5 text-xs ${
                   atk.severity === 'critical'
-                    ? 'border-rose-500/40 bg-rose-500/12 text-rose-100'
+                    ? 'border-red-500/55 bg-red-500/18 text-red-100'
                     : atk.severity === 'high'
-                      ? 'border-orange-500/35 bg-orange-500/10 text-orange-100'
-                      : 'border-slate-600/50 bg-slate-800/60 text-slate-200'
+                      ? 'border-rose-500/45 bg-rose-500/12 text-rose-100'
+                      : 'border-red-400/30 bg-red-950/35 text-red-100'
                 }`}
               >
                 <div className="mb-0.5 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold tracking-wide uppercase">
-                    Direct Attack on {atk.targetSquare}
+                  <span className="text-[10px] font-semibold tracking-wide text-red-300 uppercase">
+                    Attacked: {atk.targetSquare}
+                    {atk.defendersCount === 0 && atk.targetPiece !== 'k' ? ' • HANGING' : ''}
                   </span>
                   <span className="text-[10px] opacity-80">
                     Defenders: {atk.defendersCount}
@@ -409,20 +504,20 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               </div>
             ))}
 
-            {/* Incoming Attack Vectors */}
+            {/* All Incoming Attack Vectors */}
             {tacticalScan.incomingVectors.length > 0 && (
-              <div className="rounded-lg border border-orange-400/25 bg-slate-950/55 p-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold tracking-wider text-orange-300 uppercase">
-                  <Crosshair className="h-3 w-3" />
-                  Incoming Attack Vectors
+              <div className="rounded-lg border border-red-500/35 bg-slate-950/60 p-2.5">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold tracking-wider text-red-300 uppercase">
+                  <Crosshair className="h-3 w-3 text-[#EF4444]" />
+                  All Active Attack Vectors ({tacticalScan.incomingVectors.length})
                 </div>
-                <ul className="space-y-1">
+                <ul className="max-h-32 space-y-1 overflow-y-auto pr-1">
                   {tacticalScan.incomingVectors.map((vec, idx) => (
                     <li
                       key={`vec-${idx}`}
                       className="flex items-center gap-2 text-[11px] text-slate-200"
                     >
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400" />
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#EF4444]" />
                       <span>{vec.label}</span>
                     </li>
                   ))}
@@ -436,39 +531,100 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 <div className="flex items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                   <span>
-                    No pins, forks, discovered threats, or hanging pieces detected.
+                    No active enemy attacks, pins, forks, or hanging pieces detected.
                   </span>
                 </div>
               )}
           </div>
         </section>
 
-        {/* Section 3: Chronological Move Ledger (Strict Sequential, No Redo) */}
+        {/* Section 3: Interactive PGN Move Ledger (Undo / Redo / Jump to Any Move) */}
         <section className="glass-subcard rounded-xl p-3.5">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
-              Sequential Move Ledger
+              PGN Move History
             </span>
-            <span className="inline-flex items-center gap-1 rounded bg-slate-800/80 px-2 py-0.5 text-[10px] font-medium text-slate-300">
-              <Lock className="h-2.5 w-2.5 text-amber-400" />
-              Undo Disabled
-            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={onUndo}
+                title="Undo (Ctrl+Z)"
+                className="inline-flex items-center gap-1 rounded bg-white/8 px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Undo2 className="h-3 w-3" />
+                Undo
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={onRedo}
+                title="Redo (Ctrl+Y)"
+                className="inline-flex items-center gap-1 rounded bg-white/8 px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:bg-white/15 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Redo2 className="h-3 w-3" />
+                Redo
+              </button>
+            </div>
           </div>
 
           {movePairs.length === 0 ? (
             <p className="text-xs text-slate-400">
-              Initial position ready. Move 1 begins chronologically—all moves are final.
+              Initial position ready. Play a move or use Undo / Redo anytime.
             </p>
           ) : (
-            <div className="max-h-36 space-y-1 overflow-y-auto pr-1 font-mono text-xs">
+            <div className="max-h-40 space-y-1 overflow-y-auto pr-1 font-mono text-xs">
+              <button
+                type="button"
+                onClick={() => onJumpToPly(0)}
+                className={`w-full rounded px-2 py-0.5 text-left text-[10px] transition ${
+                  activePly === 0
+                    ? 'bg-emerald-500/20 font-semibold text-emerald-200'
+                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                }`}
+              >
+                0. Start Position
+              </button>
               {movePairs.map((pair) => (
                 <div
                   key={pair.moveNum}
-                  className="grid grid-cols-[2.2rem_1fr_1fr] items-center rounded bg-slate-950/50 px-2 py-1"
+                  className="grid grid-cols-[2.2rem_1fr_1fr] items-center gap-1 rounded bg-slate-950/50 px-1.5 py-0.5"
                 >
-                  <span className="text-slate-500">{pair.moveNum}.</span>
-                  <span className="text-slate-100">{pair.white?.san ?? ''}</span>
-                  <span className="text-slate-300">{pair.black?.san ?? ''}</span>
+                  <span className="pl-1 text-slate-500">{pair.moveNum}.</span>
+                  {pair.white ? (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToPly(pair.white!.ply)}
+                      className={`rounded px-1.5 py-0.5 text-left transition ${
+                        activePly === pair.white.ply
+                          ? 'bg-cyan-500/25 font-bold text-cyan-200 ring-1 ring-cyan-400/40'
+                          : pair.white.ply > activePly
+                            ? 'text-slate-500 italic hover:bg-white/5 hover:text-slate-300'
+                            : 'text-slate-100 hover:bg-white/10'
+                      }`}
+                    >
+                      {pair.white.move.san}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  {pair.black ? (
+                    <button
+                      type="button"
+                      onClick={() => onJumpToPly(pair.black!.ply)}
+                      className={`rounded px-1.5 py-0.5 text-left transition ${
+                        activePly === pair.black.ply
+                          ? 'bg-cyan-500/25 font-bold text-cyan-200 ring-1 ring-cyan-400/40'
+                          : pair.black.ply > activePly
+                            ? 'text-slate-500 italic hover:bg-white/5 hover:text-slate-300'
+                            : 'text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      {pair.black.move.san}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
                 </div>
               ))}
             </div>

@@ -53,6 +53,25 @@ export interface AttackVector {
   severity: 'critical' | 'high' | 'medium';
 }
 
+export interface EnemyAttackArrow {
+  from: Square;
+  to: Square;
+  kind: 'piece_attack' | 'king_zone';
+  severity: 'critical' | 'high' | 'medium';
+  attackerPiece: PieceSymbol;
+  targetPiece?: PieceSymbol;
+}
+
+export interface DangerSquareInfo {
+  square: Square;
+  severity: 'critical' | 'high' | 'medium';
+  isAttacked: boolean;
+  isHanging: boolean;
+  isPinned: boolean;
+  pinKind?: 'absolute' | 'relative';
+  attackerCount: number;
+}
+
 export interface TacticalScanResult {
   inCheck: boolean;
   isCheckmate: boolean;
@@ -63,6 +82,8 @@ export interface TacticalScanResult {
   forks: ForkThreat[];
   discoveredThreats: DiscoveredThreat[];
   incomingVectors: AttackVector[];
+  enemyAttackArrows: EnemyAttackArrow[];
+  dangerSquares: DangerSquareInfo[];
   materialBalance: number; // positive = advantage for userColor
 }
 
@@ -525,9 +546,11 @@ export function scanTacticalThreats(
     }
   }
 
-  // 4. Incoming Attack Vectors
+  // 4. All Active Enemy Attack Arrows, Incoming Vectors & Danger Squares (no truncation)
   const incomingVectors: AttackVector[] = [];
+  const enemyAttackArrows: EnemyAttackArrow[] = [];
   const vecSeen = new Set<string>();
+  const arrowSeen = new Set<string>();
 
   if (options?.engineThreatMove) {
     const key = `${options.engineThreatMove.from}-${options.engineThreatMove.to}`;
@@ -542,26 +565,37 @@ export function scanTacticalThreats(
     });
   }
 
-  for (const atk of directAttacks.slice(0, 4)) {
+  for (const atk of directAttacks) {
     for (const src of atk.attackers) {
       const key = `${src.square}-${atk.targetSquare}`;
-      if (vecSeen.has(key)) continue;
-      vecSeen.add(key);
-      incomingVectors.push({
-        from: src.square,
-        to: atk.targetSquare,
-        label: `${PIECE_NAMES[src.type]} (${src.square}) targets ${PIECE_NAMES[atk.targetPiece]} (${atk.targetSquare})`,
-        severity: atk.severity,
-      });
+      if (!vecSeen.has(key)) {
+        vecSeen.add(key);
+        incomingVectors.push({
+          from: src.square,
+          to: atk.targetSquare,
+          label: `${PIECE_NAMES[src.type]} (${src.square}) targets ${PIECE_NAMES[atk.targetPiece]} (${atk.targetSquare})`,
+          severity: atk.severity,
+        });
+      }
+      if (!arrowSeen.has(key)) {
+        arrowSeen.add(key);
+        enemyAttackArrows.push({
+          from: src.square,
+          to: atk.targetSquare,
+          kind: 'piece_attack',
+          severity: atk.severity,
+          attackerPiece: src.type,
+          targetPiece: atk.targetPiece,
+        });
+      }
     }
   }
 
-  // Also check if opponent has high-value next-move tactical threats near King/Queen if engine threat not yet set
+  // Always scan key King-zone squares for active enemy piece pressure
   const userKing = userPieces.find((p) => p.type === 'k');
   const inCheck = chess.turn() === userColor && chess.inCheck();
 
-  if (incomingVectors.length === 0 && userKing) {
-    // Check pieces aiming at squares adjacent to user's King
+  if (userKing) {
     const [kf, kr] = squareToCoords(userKing.square);
     for (const [df, dr] of ALL_DIRS) {
       const ringSq = coordsToSquare(kf + df, kr + dr);
@@ -570,16 +604,68 @@ export function scanTacticalThreats(
       for (const ra of ringAttackers) {
         if (ra.type === 'k') continue;
         const key = `${ra.square}-${ringSq}`;
-        if (!vecSeen.has(key) && incomingVectors.length < 3) {
+        if (!arrowSeen.has(key)) {
+          arrowSeen.add(key);
+          enemyAttackArrows.push({
+            from: ra.square,
+            to: ringSq,
+            kind: 'king_zone',
+            severity: 'high',
+            attackerPiece: ra.type,
+          });
+        }
+        if (!vecSeen.has(key)) {
           vecSeen.add(key);
           incomingVectors.push({
             from: ra.square,
             to: ringSq,
             label: `${PIECE_NAMES[ra.type]} (${ra.square}) pressures King zone square ${ringSq}`,
-            severity: 'medium',
+            severity: 'high',
           });
         }
       }
+    }
+  }
+
+  // Danger square map: every user piece under attack, hanging, or pinned (absolute/relative)
+  const severityRank: Record<'critical' | 'high' | 'medium', number> = {
+    critical: 0,
+    high: 1,
+    medium: 2,
+  };
+  const dangerMap = new Map<Square, DangerSquareInfo>();
+
+  for (const atk of directAttacks) {
+    const isHanging = atk.targetPiece !== 'k' && atk.defendersCount === 0;
+    dangerMap.set(atk.targetSquare, {
+      square: atk.targetSquare,
+      severity: atk.severity,
+      isAttacked: true,
+      isHanging,
+      isPinned: false,
+      attackerCount: atk.attackers.length,
+    });
+  }
+
+  for (const pin of pins) {
+    const pinSev: 'critical' | 'high' = pin.kind === 'absolute' ? 'critical' : 'high';
+    const existing = dangerMap.get(pin.pinnedSquare);
+    if (existing) {
+      existing.isPinned = true;
+      existing.pinKind = pin.kind;
+      if (severityRank[pinSev] < severityRank[existing.severity]) {
+        existing.severity = pinSev;
+      }
+    } else {
+      dangerMap.set(pin.pinnedSquare, {
+        square: pin.pinnedSquare,
+        severity: pinSev,
+        isAttacked: false,
+        isHanging: false,
+        isPinned: true,
+        pinKind: pin.kind,
+        attackerCount: 0,
+      });
     }
   }
 
@@ -593,6 +679,8 @@ export function scanTacticalThreats(
     forks,
     discoveredThreats,
     incomingVectors,
+    enemyAttackArrows,
+    dangerSquares: Array.from(dangerMap.values()),
     materialBalance,
   };
 }

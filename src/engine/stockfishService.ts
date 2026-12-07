@@ -459,6 +459,20 @@ export class StockfishWorkerClient {
     }
   }
 
+  cancelActiveSearch(): void {
+    this.activeRunId++;
+    this.pendingStart = null;
+    this.onUpdateCb = null;
+    this.clearTimers();
+    if (this.phase !== 'idle' && this.worker) {
+      this.phase = 'stopping';
+      this.worker.postMessage('stop');
+      this.worker.postMessage('isready');
+    } else {
+      this.phase = 'idle';
+    }
+  }
+
   async analyzePosition(
     fen: string,
     userColor: Color,
@@ -466,16 +480,7 @@ export class StockfishWorkerClient {
   ): Promise<void> {
     const chess = new Chess(fen);
     if (chess.isGameOver()) {
-      this.activeRunId++;
-      this.pendingStart = null;
-      if (this.phase !== 'idle' && this.worker) {
-        this.phase = 'stopping';
-        this.worker.postMessage('stop');
-        this.worker.postMessage('isready');
-      } else {
-        this.phase = 'idle';
-      }
-      this.clearTimers();
+      this.cancelActiveSearch();
       onUpdate({
         fen,
         userColor,
@@ -500,16 +505,7 @@ export class StockfishWorkerClient {
 
     // Strictly NEVER calculate or suggest moves on the opponent's turn
     if (chess.turn() !== userColor) {
-      this.activeRunId++;
-      this.pendingStart = null;
-      this.clearTimers();
-      if (this.phase !== 'idle' && this.worker) {
-        this.phase = 'stopping';
-        this.worker.postMessage('stop');
-        this.worker.postMessage('isready');
-      } else {
-        this.phase = 'idle';
-      }
+      this.cancelActiveSearch();
       onUpdate({
         fen,
         userColor,
@@ -528,7 +524,9 @@ export class StockfishWorkerClient {
       return;
     }
 
+    const reqId = ++this.activeRunId;
     await this.init();
+    if (this.activeRunId !== reqId) return;
 
     // If a search is currently active, stop cleanly and wait for readyok before launching next search
     if (this.phase !== 'idle' && this.worker) {
@@ -709,15 +707,15 @@ export class StockfishWorkerClient {
     const isUserTurn = turn === this.activeUserColor;
     const elapsedMs = Math.round(performance.now() - this.activeStartTs);
 
-    // Zero Flicker While Thinking: withhold bestMove and pvLines until search completes
-    if (isSearching) {
+    // Zero Flicker While Thinking + Strict Single-Side Isolation
+    if (isSearching || !isUserTurn) {
       return {
         fen: this.activeFen,
         userColor: this.activeUserColor,
         turn,
-        depth: topPv?.depth ?? 0,
-        elapsedMs,
-        isSearching: true,
+        depth: isSearching ? (topPv?.depth ?? 0) : 0,
+        elapsedMs: isSearching ? elapsedMs : 0,
+        isSearching,
         multiThreaded: this.multiThreaded,
         evalCpForUser: null,
         mateInForUser: null,

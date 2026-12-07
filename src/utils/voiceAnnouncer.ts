@@ -1,7 +1,13 @@
+import type { Color } from 'chess.js';
 import type { GameVariant } from '../engine/racingKingsRules';
 
 export interface VoiceFormatOptions {
   variant?: GameVariant;
+}
+
+export interface VoiceAnnounceOptions extends VoiceFormatOptions {
+  turn?: Color;
+  userColor?: Color;
 }
 
 const PIECE_WORDS: Record<string, string> = {
@@ -182,11 +188,21 @@ export function cancelVoiceAnnouncement(): void {
 
 /**
  * Speaks a chess move command in a bold, high-clarity commanding voice.
+ * Strictly aborts if turn !== userColor so opponent moves are never spoken.
  */
 export function announceChessMove(
   san: string,
-  options?: VoiceFormatOptions
+  options?: VoiceAnnounceOptions
 ): string | null {
+  if (
+    options?.turn !== undefined &&
+    options?.userColor !== undefined &&
+    options.turn !== options.userColor
+  ) {
+    cancelVoiceAnnouncement();
+    return null;
+  }
+
   const spoken = formatChessMoveForSpeech(san, options);
   if (!spoken) return null;
 

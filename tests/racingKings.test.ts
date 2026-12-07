@@ -425,7 +425,7 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
     };
 
     try {
-      const phrase = announceChessMove('Nxf3');
+      const phrase = announceChessMove('Nxf3', { turn: 'w', userColor: 'w' });
       expect(phrase).toBe('Knight takes F 3');
       expect(calls).toEqual(['cancel', 'speak']);
       expect(spokenUtterances).toHaveLength(1);
@@ -436,9 +436,84 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
         rate: 1.05,
         voice: davidVoice,
       });
+
+      // Strict turn guard: never speak when turn !== userColor
+      calls.length = 0;
+      const blockedWhite = announceChessMove('Ke3', {
+        variant: 'racing_kings',
+        turn: 'b',
+        userColor: 'w',
+      });
+      expect(blockedWhite).toBeNull();
+      expect(calls).toEqual(['cancel']);
+      expect(spokenUtterances).toHaveLength(1);
+
+      calls.length = 0;
+      const blockedBlack = announceChessMove('Ke3', {
+        variant: 'racing_kings',
+        turn: 'w',
+        userColor: 'b',
+      });
+      expect(blockedBlack).toBeNull();
+      expect(calls).toEqual(['cancel']);
+      expect(spokenUtterances).toHaveLength(1);
     } finally {
       (globalThis as Record<string, unknown>).window = origWindow;
       (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
     }
+  });
+
+  it('prevents mid-search opponent-turn leaks when switching White->Black or advancing to opponent turn', async () => {
+    const rkClient = new RacingKingsWorkerClient();
+    await rkClient.init();
+
+    const whiteSnaps: EngineAnalysisResult[] = [];
+    const blackSnaps: EngineAnalysisResult[] = [];
+
+    // 1. Start a White search on White's turn, then immediately switch to Play Black mid-search
+    const pWhite = rkClient.analyzePosition(RACING_KINGS_INITIAL_FEN, 'w', (snap) => {
+      whiteSnaps.push(snap);
+    });
+    rkClient.cancelActiveSearch();
+    const pBlack = rkClient.analyzePosition(RACING_KINGS_INITIAL_FEN, 'b', (snap) => {
+      blackSnaps.push(snap);
+    });
+
+    await Promise.all([pWhite, pBlack]);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // White search must never have emitted a completed recommendation after cancellation
+    expect(whiteSnaps.some((s) => !s.isSearching && s.bestMove !== null)).toBe(false);
+    // Black search on White's turn must strictly emit null recommendations
+    expect(blackSnaps).toHaveLength(1);
+    expect(blackSnaps[0].isSearching).toBe(false);
+    expect(blackSnaps[0].bestMove).toBeNull();
+    expect(blackSnaps[0].pureBestMove).toBeNull();
+    expect(blackSnaps[0].pvLines).toHaveLength(0);
+
+    // 2. Advance from White's turn to Black's turn mid-search for White user
+    const afterWhiteMove = applyRacingKingsMove(RACING_KINGS_INITIAL_FEN, 'h2g3');
+    const staleWhiteSnaps: EngineAnalysisResult[] = [];
+    const oppTurnSnaps: EngineAnalysisResult[] = [];
+
+    const pTurn1 = rkClient.analyzePosition(RACING_KINGS_INITIAL_FEN, 'w', (snap) => {
+      staleWhiteSnaps.push(snap);
+    });
+    rkClient.cancelActiveSearch();
+    const pTurn2 = rkClient.analyzePosition(afterWhiteMove.fen, 'w', (snap) => {
+      oppTurnSnaps.push(snap);
+    });
+
+    await Promise.all([pTurn1, pTurn2]);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(staleWhiteSnaps.some((s) => !s.isSearching && s.bestMove !== null)).toBe(false);
+    expect(oppTurnSnaps).toHaveLength(1);
+    expect(oppTurnSnaps[0].turn).toBe('b');
+    expect(oppTurnSnaps[0].bestMove).toBeNull();
+    expect(oppTurnSnaps[0].pureBestMove).toBeNull();
+    expect(oppTurnSnaps[0].pvLines).toHaveLength(0);
+
+    rkClient.dispose();
   });
 });

@@ -367,16 +367,18 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                disabled={!isUserTurn || !activeBestMove || Boolean(matchOutcome)}
-                onClick={onReplayVoice}
-                title="Replay spoken move command"
-                className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Volume2 className="h-3 w-3" />
-                Replay
-              </button>
+              {isUserTurn && !matchOutcome && (
+                <button
+                  type="button"
+                  disabled={!activeBestMove}
+                  onClick={onReplayVoice}
+                  title="Replay spoken move command"
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Volume2 className="h-3 w-3" />
+                  Replay
+                </button>
+              )}
 
               <button
                 type="button"
@@ -407,20 +409,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
             </div>
           </div>
 
-          {!isUserTurn && !matchOutcome ? (
-            <div className="space-y-2.5">
-              <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 p-3 text-xs text-amber-100">
-                <div className="font-semibold text-amber-200">
-                  Awaiting Opponent ({opponentSideLabel}) Move...
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
-                  {isRacingKings
-                    ? `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Active opponent attacks and blocked Rank 7/8 squares are shown in red while waiting for ${opponentSideLabel}.`
-                    : `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Stockfish 19 (1.4s blitz) runs only once ${opponentSideLabel} moves.`}
-                </p>
-              </div>
-            </div>
-          ) : matchOutcome ? (
+          {matchOutcome ? (
             <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-xs font-medium text-amber-200">
               {matchOutcome.kind === 'equalizer_draw'
                 ? 'Equalizer Draw — both Kings reached Rank 8. Start a New Match or Undo.'
@@ -433,6 +422,19 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                       : matchOutcome.kind === 'resignation'
                         ? 'Opponent resigned. Start a New Match or Undo.'
                         : 'Game drawn. Start a New Match or Undo to continue.'}
+            </div>
+          ) : !isUserTurn ? (
+            <div className="space-y-2.5">
+              <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 p-3 text-xs text-amber-100">
+                <div className="font-semibold text-amber-200">
+                  Awaiting Opponent ({opponentSideLabel}) Move...
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                  {isRacingKings
+                    ? `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Active opponent attacks and blocked Rank 7/8 squares are shown in red while waiting for ${opponentSideLabel}.`
+                    : `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Stockfish 19 (1.4s blitz) runs only once ${opponentSideLabel} moves.`}
+                </p>
+              </div>
             </div>
           ) : !engineReady && !engineResult ? (
             <p className="text-xs text-slate-400">
@@ -472,7 +474,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                   : '1.4s blitz MultiPV 4 evaluation (1.7s cap). Locking 1 optimal arrow & voice callout…'}
               </p>
             </div>
-          ) : activeBestMove ? (
+          ) : isUserTurn && activeBestMove ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2">
                 <div>

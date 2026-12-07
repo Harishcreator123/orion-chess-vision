@@ -332,10 +332,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     [boardOrientation, enemyAttackArrows]
   );
 
-  const bestGeom = persistentArrow
+  const bestMoveArrow =
+    turn === userColor && !disabled ? persistentArrow : null;
+  const targetReticle = bestMoveArrow?.to ?? null;
+
+  const bestGeom = bestMoveArrow
     ? computeArrowGeometry(
-        persistentArrow.from,
-        persistentArrow.to,
+        bestMoveArrow.from,
+        bestMoveArrow.to,
         boardOrientation,
         0
       )
@@ -397,9 +401,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const isLegalTarget = Boolean(legalTargets && legalTargets.length > 0);
             const piece = getPieceAt(sq);
 
-            const isArrowOrigin = persistentArrow?.from === sq;
-            const isArrowTarget = persistentArrow?.to === sq;
-            const isLockedPhase = persistentArrow?.phase === 'locked';
+            const isArrowOrigin = bestMoveArrow?.from === sq;
+            const isArrowTarget = targetReticle === sq;
+            const isLockedPhase = bestMoveArrow?.phase === 'locked';
 
             const isVictoryKing =
               victoryHighlight?.userKingSquare === sq ||
@@ -690,11 +694,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               </g>
             ))}
 
-          {bestGeom && persistentArrow && !victoryHighlight && (
+          {bestGeom && bestMoveArrow && !victoryHighlight && (
             <g
-              opacity={persistentArrow.phase === 'active' ? 0.94 : 0.52}
+              opacity={bestMoveArrow.phase === 'active' ? 0.94 : 0.52}
               filter={
-                persistentArrow.phase === 'active'
+                bestMoveArrow.phase === 'active'
                   ? 'url(#arrow-active-glow)'
                   : 'url(#arrow-shadow)'
               }
@@ -705,29 +709,29 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 x2={bestGeom.x2}
                 y2={bestGeom.y2}
                 stroke={
-                  persistentArrow.phase === 'active'
+                  bestMoveArrow.phase === 'active'
                     ? 'url(#arrow-best-grad)'
                     : 'url(#arrow-locked-grad)'
                 }
-                strokeWidth={persistentArrow.phase === 'active' ? 14 : 11}
-                strokeDasharray={persistentArrow.phase === 'locked' ? '14 10' : undefined}
+                strokeWidth={bestMoveArrow.phase === 'active' ? 14 : 11}
+                strokeDasharray={bestMoveArrow.phase === 'locked' ? '14 10' : undefined}
                 strokeLinecap="round"
               />
               <polygon
                 points={bestGeom.headPoints}
-                fill={persistentArrow.phase === 'active' ? '#22d3ee' : '#38bdf8'}
+                fill={bestMoveArrow.phase === 'active' ? '#22d3ee' : '#38bdf8'}
               />
             </g>
           )}
         </svg>
 
         {/* Sleek Translucent Status Pill for Locked Persistent Arrow */}
-        {persistentArrow && persistentArrow.phase === 'locked' && !victoryHighlight && (
+        {bestMoveArrow && bestMoveArrow.phase === 'locked' && !victoryHighlight && (
           <div className="pointer-events-none absolute top-2.5 right-2.5 z-30 flex items-center gap-1.5 rounded-full border border-cyan-300/35 bg-slate-950/75 px-3 py-1 text-[11px] font-medium text-cyan-200 backdrop-blur-md shadow-lg">
             <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
             <span>
-              Awaiting Opponent&apos;s Next Move • Locked ({persistentArrow.from}→
-              {persistentArrow.to})
+              Awaiting Opponent&apos;s Next Move • Locked ({bestMoveArrow.from}→
+              {bestMoveArrow.to})
             </span>
           </div>
         )}

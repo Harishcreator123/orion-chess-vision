@@ -1829,13 +1829,36 @@ export class RacingKingsWorkerClient {
     }
   }
 
-  private finishWithOutput(output: RacingKingsSearchOutput): void {
+  private finishWithOutput(output: RacingKingsSearchOutput, runId?: number): void {
+    if (runId !== undefined && runId !== this.activeRunId) return;
     this.clearWatchdog();
     const meta = this.currentMeta;
     if (!meta) return;
     this.currentMeta = null;
 
     const isUserTurn = meta.turn === meta.userColor;
+    if (!isUserTurn) {
+      meta.onUpdate({
+        fen: meta.fen,
+        userColor: meta.userColor,
+        turn: meta.turn,
+        depth: 0,
+        elapsedMs: 0,
+        isSearching: false,
+        multiThreaded: false,
+        evalCpForUser: null,
+        mateInForUser: null,
+        bestMove: null,
+        pureBestMove: null,
+        opponentThreatMove: null,
+        pvLines: [],
+        engineName: 'racing_kings',
+      });
+      this.pendingResolve?.();
+      this.pendingResolve = null;
+      return;
+    }
+
     meta.onUpdate({
       fen: meta.fen,
       userColor: meta.userColor,
@@ -1846,16 +1869,25 @@ export class RacingKingsWorkerClient {
       multiThreaded: false,
       evalCpForUser: output.evalCpForUser,
       mateInForUser: output.winInPliesForUser,
-      // Strictly never emit opponent recommendations on opponent's turn
-      bestMove: isUserTurn ? output.bestMove : null,
-      pureBestMove: isUserTurn ? output.pureBestMove : null,
+      bestMove: output.bestMove,
+      pureBestMove: output.pureBestMove,
       opponentThreatMove: null,
-      pvLines: isUserTurn ? output.pvLines : [],
+      pvLines: output.pvLines,
       engineName: 'racing_kings',
     });
 
     this.pendingResolve?.();
     this.pendingResolve = null;
+  }
+
+  cancelActiveSearch(): void {
+    this.clearWatchdog();
+    this.activeRunId++;
+    this.currentMeta = null;
+    if (this.pendingResolve) {
+      this.pendingResolve();
+      this.pendingResolve = null;
+    }
   }
 
   async analyzePosition(
@@ -1869,9 +1901,8 @@ export class RacingKingsWorkerClient {
       historyFens?: string[];
     }
   ): Promise<void> {
-    await this.init();
-    this.clearWatchdog();
-    this.activeRunId++;
+    // Invalidate any in-flight search synchronously BEFORE awaiting init()
+    this.cancelActiveSearch();
     const runId = this.activeRunId;
 
     const state = parseRacingKingsFen(fen, options?.whiteOnEighth);
@@ -1925,6 +1956,9 @@ export class RacingKingsWorkerClient {
       return;
     }
 
+    await this.init();
+    if (this.activeRunId !== runId) return;
+
     const startTs = performance.now();
 
     this.currentMeta = {
@@ -1975,10 +2009,13 @@ export class RacingKingsWorkerClient {
           plyCount: options?.plyCount,
           historyFens: options?.historyFens,
         });
-        this.finishWithOutput({
-          ...quickOut,
-          elapsedMs: Math.round(performance.now() - startTs),
-        });
+        this.finishWithOutput(
+          {
+            ...quickOut,
+            elapsedMs: Math.round(performance.now() - startTs),
+          },
+          runId
+        );
       }, hardCapMs);
 
       if (this.worker) {
@@ -2009,7 +2046,7 @@ export class RacingKingsWorkerClient {
             plyCount: options?.plyCount,
             historyFens: options?.historyFens,
           });
-          this.finishWithOutput(out);
+          this.finishWithOutput(out, runId);
         }, 0);
       }
     });

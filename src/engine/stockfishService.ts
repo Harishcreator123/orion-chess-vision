@@ -72,12 +72,10 @@ export interface EngineAnalysisResult {
   engineName?: 'stockfish' | 'racing_kings';
 }
 
-const MAIN_ANALYSIS_BUDGET_MS = 4200;
-const GRACEFUL_STOP_MS = 4500;
-const HARD_WATCHDOG_MS = 4800;
-const OPPONENT_EVAL_BUDGET_MS = 900;
-const OPPONENT_WATCHDOG_MS = 1300;
-const INFO_EMIT_THROTTLE_MS = 120;
+export const MAIN_ANALYSIS_BUDGET_MS = 1400;
+const GRACEFUL_STOP_MS = 1550;
+export const HARD_WATCHDOG_MS = 1700;
+const INFO_EMIT_THROTTLE_MS = 100;
 
 function uciLineToSan(fen: string, uciMoves: string[], maxMoves = 6): string[] {
   const chess = new Chess(fen);
@@ -469,7 +467,14 @@ export class StockfishWorkerClient {
     const chess = new Chess(fen);
     if (chess.isGameOver()) {
       this.activeRunId++;
-      this.phase = 'idle';
+      this.pendingStart = null;
+      if (this.phase !== 'idle' && this.worker) {
+        this.phase = 'stopping';
+        this.worker.postMessage('stop');
+        this.worker.postMessage('isready');
+      } else {
+        this.phase = 'idle';
+      }
       this.clearTimers();
       onUpdate({
         fen,
@@ -485,6 +490,36 @@ export class StockfishWorkerClient {
             : 30000
           : 0,
         mateInForUser: chess.isCheckmate() ? 0 : null,
+        bestMove: null,
+        pureBestMove: null,
+        opponentThreatMove: null,
+        pvLines: [],
+      });
+      return;
+    }
+
+    // Strictly NEVER calculate or suggest moves on the opponent's turn
+    if (chess.turn() !== userColor) {
+      this.activeRunId++;
+      this.pendingStart = null;
+      this.clearTimers();
+      if (this.phase !== 'idle' && this.worker) {
+        this.phase = 'stopping';
+        this.worker.postMessage('stop');
+        this.worker.postMessage('isready');
+      } else {
+        this.phase = 'idle';
+      }
+      onUpdate({
+        fen,
+        userColor,
+        turn: chess.turn(),
+        depth: 0,
+        elapsedMs: 0,
+        isSearching: false,
+        multiThreaded: this.multiThreaded,
+        evalCpForUser: null,
+        mateInForUser: null,
         bestMove: null,
         pureBestMove: null,
         opponentThreatMove: null,
@@ -532,28 +567,28 @@ export class StockfishWorkerClient {
     this.onUpdateCb = onUpdate;
 
     const isUserTurn = new Chess(fen).turn() === userColor;
+    if (!isUserTurn) {
+      this.phase = 'idle';
+      onUpdate(this.buildSnapshot(false));
+      return;
+    }
 
     // Emit initial searching status with null bestMove (zero arrow flicker while thinking)
     onUpdate(this.buildSnapshot(true));
 
-    this.worker.postMessage(`setoption name MultiPV value ${isUserTurn ? 4 : 1}`);
+    this.worker.postMessage('setoption name MultiPV value 4');
     this.worker.postMessage(`position fen ${fen}`);
-    if (isUserTurn) {
-      // MultiPV 4 deep search with strict 4.2s analysis budget
-      this.worker.postMessage(`go depth 22 movetime ${MAIN_ANALYSIS_BUDGET_MS}`);
-    } else {
-      // Opponent turn: eval-only pass (never suggests opponent moves)
-      this.worker.postMessage(`go depth 14 movetime ${OPPONENT_EVAL_BUDGET_MS}`);
-    }
+    // MultiPV 4 blitz search with 1.4s budget and 1.7s hard watchdog cap
+    this.worker.postMessage(`go depth 20 movetime ${MAIN_ANALYSIS_BUDGET_MS}`);
 
     this.clearTimers();
     this.gracefulStopTimer = setTimeout(() => {
       if (this.activeRunId === runId && this.phase !== 'idle') {
         this.worker?.postMessage('stop');
       }
-    }, isUserTurn ? GRACEFUL_STOP_MS : OPPONENT_WATCHDOG_MS - 150);
+    }, GRACEFUL_STOP_MS);
 
-    // Hard 4.8s watchdog cap guarantees completion under 5 seconds even on slow WASM threads
+    // Hard 1.7s watchdog cap guarantees fast 3+2 Blitz turnarounds
     this.hardWatchdogTimer = setTimeout(() => {
       if (this.activeRunId === runId && this.phase !== 'idle') {
         this.worker?.postMessage('stop');
@@ -561,7 +596,7 @@ export class StockfishWorkerClient {
         this.phase = 'idle';
         this.onUpdateCb?.(this.buildSnapshot(false));
       }
-    }, isUserTurn ? HARD_WATCHDOG_MS : OPPONENT_WATCHDOG_MS);
+    }, HARD_WATCHDOG_MS);
   }
 
   private handleEngineMessage(line: string): void {
@@ -618,13 +653,13 @@ export class StockfishWorkerClient {
           return;
         }
 
-        // Optional quick opponent threat probe ONLY if well within the 4.8s hard budget
+        // Optional quick opponent threat probe ONLY if well within the 1.7s hard budget
         const elapsed = performance.now() - this.activeStartTs;
-        const remaining = HARD_WATCHDOG_MS - 350 - elapsed;
-        const flippedFen = remaining >= 240 ? buildFlippedTurnFen(this.activeFen) : null;
+        const remaining = HARD_WATCHDOG_MS - 200 - elapsed;
+        const flippedFen = remaining >= 200 ? buildFlippedTurnFen(this.activeFen) : null;
         if (flippedFen && this.worker) {
           const runId = this.activeRunId;
-          const probeBudget = Math.min(280, Math.floor(remaining));
+          const probeBudget = Math.min(180, Math.floor(remaining));
           this.phase = 'threat';
           this.pendingThreatProbe = { runId, flippedFen };
           this.onUpdateCb?.(this.buildSnapshot(true));

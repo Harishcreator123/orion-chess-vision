@@ -9,6 +9,8 @@ import {
   Sparkles,
   Trophy,
   Undo2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
 import type { AuthSession } from '../api/client';
@@ -42,6 +44,11 @@ import type { MoveEffectEvent } from './BoardEffectsLayer';
 import { ChessBoard, type PersistentArrow } from './ChessBoard';
 import { TacticalSidebar, type MatchOutcome } from './TacticalSidebar';
 import type { SmokeReactiveTone } from './SmokeBackdrop';
+import {
+  announceChessMove,
+  cancelVoiceAnnouncement,
+  unlockVoiceAudio,
+} from '../utils/voiceAnnouncer';
 
 interface ChessWorkspaceProps {
   session: AuthSession;
@@ -143,12 +150,14 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
 
   const [moveEffect, setMoveEffect] = useState<MoveEffectEvent | null>(null);
   const [matchOutcome, setMatchOutcome] = useState<MatchOutcome | null>(null);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
 
   const rkEngineRef = useRef<RacingKingsWorkerClient | null>(null);
   const sfEngineRef = useRef<StockfishWorkerClient | null>(null);
   const effectCounterRef = useRef(0);
   const preMoveAnalysisRef = useRef<EngineAnalysisResult | null>(null);
   const smokeDecayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSpokenKeyRef = useRef<string | null>(null);
   const fenHistoryRef = useRef(fenHistory);
   fenHistoryRef.current = fenHistory;
 
@@ -218,6 +227,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   useEffect(() => {
     return () => {
       if (smokeDecayTimerRef.current) clearTimeout(smokeDecayTimerRef.current);
+      cancelVoiceAnnouncement();
       onReactiveSmokeTone?.('idle');
     };
   }, [onReactiveSmokeTone]);
@@ -335,10 +345,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     const sfClient = sfEngineRef.current;
     if (!sfClient) return;
 
-    const turnNow = new Chess(fen).turn();
-    if (turnNow === userColor) {
-      setPersistentArrow(null);
-    }
+    // Never retain or display any recommendation arrow on opponent's turn or while thinking
+    setPersistentArrow(null);
 
     void sfClient
       .analyzePosition(fen, userColor, (snapshot) => {
@@ -383,14 +391,13 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       : engineResult.bestMove;
   }, [engineResult, fen, gameMode, playstyleMode, userColor]);
 
-  // Lock in 1 single directional arrow & target reticle once search finishes on User's turn
+  // Lock in 1 single directional arrow & target reticle strictly on User's turn
   useEffect(() => {
-    if (
-      !engineResult ||
-      engineResult.isSearching ||
-      engineResult.fen !== fen ||
-      matchOutcome
-    ) {
+    if (matchOutcome || currentTurn !== userColor) {
+      setPersistentArrow(null);
+      return;
+    }
+    if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) {
       return;
     }
     if (engineResult.turn === userColor && activeBestMove) {
@@ -401,10 +408,47 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         phase: 'active',
         forFen: fen,
       });
-    } else if (gameMode === 'racing_kings') {
+    } else {
       setPersistentArrow(null);
     }
-  }, [activeBestMove, engineResult, fen, gameMode, matchOutcome, userColor]);
+  }, [activeBestMove, currentTurn, engineResult, fen, matchOutcome, userColor]);
+
+  // Bold commanding voice callout when user's move recommendation locks in
+  useEffect(() => {
+    if (
+      !voiceEnabled ||
+      matchOutcome ||
+      currentTurn !== userColor ||
+      !engineResult ||
+      engineResult.isSearching ||
+      engineResult.fen !== fen ||
+      engineResult.turn !== userColor ||
+      !activeBestMove
+    ) {
+      if (currentTurn !== userColor || !voiceEnabled || matchOutcome) {
+        cancelVoiceAnnouncement();
+        if (currentTurn !== userColor) {
+          lastSpokenKeyRef.current = null;
+        }
+      }
+      return;
+    }
+
+    const spokenKey = `${gameMode}|${userColor}|${fen}|${activeBestMove.uci}`;
+    if (lastSpokenKeyRef.current !== spokenKey) {
+      lastSpokenKeyRef.current = spokenKey;
+      announceChessMove(activeBestMove.san, { variant: gameMode });
+    }
+  }, [
+    activeBestMove,
+    currentTurn,
+    engineResult,
+    fen,
+    gameMode,
+    matchOutcome,
+    userColor,
+    voiceEnabled,
+  ]);
 
   // Refine pending move grade once post-move evaluation finishes
   useEffect(() => {
@@ -457,8 +501,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           let gradeInfo: MoveGradeInfo | null = null;
 
           if (isUserMove) {
-            // Clear recommendation arrow as soon as user plays it
+            // Clear recommendation arrow and stop voice immediately when user plays their move
             setPersistentArrow(null);
+            cancelVoiceAnnouncement();
 
             const uci = res.move.uci;
             const movedPiece = res.move.promotion ?? res.move.piece;
@@ -552,17 +597,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         let gradeInfo: MoveGradeInfo | null = null;
 
         if (isUserMove) {
-          setPersistentArrow((prev) =>
-            prev
-              ? { ...prev, phase: 'locked' }
-              : {
-                  from: move.from,
-                  to: move.to,
-                  san: move.san,
-                  phase: 'locked',
-                  forFen: fen,
-                }
-          );
+          // Strict Single-Side Isolation: clear recommendation arrow immediately on opponent's turn
+          setPersistentArrow(null);
+          cancelVoiceAnnouncement();
 
           const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
           const movedPiece = move.promotion ?? move.piece;
@@ -660,6 +697,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     setMoveEffect(null);
     setMatchOutcome(resolveSnapshotOutcome(restoredSnap, gameMode, userColor));
     preMoveAnalysisRef.current = null;
+    lastSpokenKeyRef.current = null;
+    cancelVoiceAnnouncement();
     triggerSmokeTone('idle', true);
   }, [fenHistory, gameMode, triggerSmokeTone, userColor]);
 
@@ -671,6 +710,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     setPersistentArrow(null);
     setMoveEffect(null);
     preMoveAnalysisRef.current = null;
+    lastSpokenKeyRef.current = null;
+    cancelVoiceAnnouncement();
 
     const outcome = resolveSnapshotOutcome(nextSnap, gameMode, userColor);
     setMatchOutcome(outcome);
@@ -696,6 +737,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       setPersistentArrow(null);
       setMoveEffect(null);
       preMoveAnalysisRef.current = null;
+      lastSpokenKeyRef.current = null;
+      cancelVoiceAnnouncement();
 
       const outcome = resolveSnapshotOutcome(targetSnap, gameMode, userColor);
       setMatchOutcome(outcome);
@@ -745,6 +788,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   }, [canRedo, canUndo, handleRedo, handleUndo]);
 
   function startNewMatch(nextColor: Color, nextMode: GameVariant = gameMode): void {
+    unlockVoiceAudio();
     const startFen =
       nextMode === 'racing_kings' ? RACING_KINGS_INITIAL_FEN : STANDARD_INITIAL_FEN;
     setGameMode(nextMode);
@@ -757,7 +801,29 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     setEngineResult(null);
     setEngineError(null);
     preMoveAnalysisRef.current = null;
+    lastSpokenKeyRef.current = null;
+    cancelVoiceAnnouncement();
     triggerSmokeTone('idle', true);
+  }
+
+  function handleToggleVoice(): void {
+    unlockVoiceAudio();
+    const next = !voiceEnabled;
+    setVoiceEnabled(next);
+    if (!next) {
+      cancelVoiceAnnouncement();
+    } else if (activeBestMove && currentTurn === userColor && !matchOutcome) {
+      lastSpokenKeyRef.current = `${gameMode}|${userColor}|${fen}|${activeBestMove.uci}`;
+      announceChessMove(activeBestMove.san, { variant: gameMode });
+    }
+  }
+
+  function handleReplayVoice(): void {
+    unlockVoiceAudio();
+    if (activeBestMove && currentTurn === userColor && !matchOutcome) {
+      lastSpokenKeyRef.current = `${gameMode}|${userColor}|${fen}|${activeBestMove.uci}`;
+      announceChessMove(activeBestMove.san, { variant: gameMode });
+    }
   }
 
   function switchGameMode(nextMode: GameVariant): void {
@@ -872,7 +938,10 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   }, [gameMode, matchOutcome, oppWon, userWon]);
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div
+      className="flex min-h-screen flex-col"
+      onPointerDownCapture={() => unlockVoiceAudio()}
+    >
       {/* Top Command Bar */}
       <header className="border-b border-white/10 bg-slate-950/60 px-4 py-2.5 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-3">
@@ -969,6 +1038,48 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 }`}
               >
                 Play Black
+              </button>
+            </div>
+
+            {/* Voice ON / OFF & Replay Controls */}
+            <div className="flex items-center gap-1 rounded-xl border border-cyan-400/25 bg-slate-900/80 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={handleToggleVoice}
+                title={
+                  voiceEnabled
+                    ? 'Voice callouts ON (click to mute)'
+                    : 'Voice callouts OFF (click to enable)'
+                }
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
+                  voiceEnabled
+                    ? 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/45'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {voiceEnabled ? (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-cyan-300" />
+                    Voice ON
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-3.5 w-3.5" />
+                    Voice OFF
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  currentTurn !== userColor || !activeBestMove || Boolean(matchOutcome)
+                }
+                onClick={handleReplayVoice}
+                title="Replay spoken move command"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium text-emerald-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                Replay Voice
               </button>
             </div>
 
@@ -1220,13 +1331,15 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
             onTogglePlaystyle={() =>
               setPlaystyleMode((m) => (m === 'humanized' ? 'pure' : 'humanized'))
             }
-            persistentArrow={persistentArrow}
             latestMoveGrade={latestMoveGrade}
             greatOrBestCount={greatOrBestCount}
             tacticalScan={tacticalScan}
             engineReady={activeEngineReady}
             engineError={engineError}
             matchOutcome={matchOutcome}
+            voiceEnabled={voiceEnabled}
+            onToggleVoice={handleToggleVoice}
+            onReplayVoice={handleReplayVoice}
           />
         </div>
       </main>

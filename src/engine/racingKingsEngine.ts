@@ -41,9 +41,8 @@ const TT_EXACT = 1;
 const TT_LOWER = 2;
 const TT_UPPER = 3;
 
-const DEFAULT_SOFT_BUDGET_MS = 1600;
-const DEFAULT_HARD_CAP_MS = 2000;
-const OPPONENT_EVAL_BUDGET_MS = 240;
+export const MAIN_SEARCH_BUDGET_MS = 900;
+export const HARD_WATCHDOG_MS = 1200;
 
 const PIECE_VALUES_CP = [0, 100, 315, 335, 510, 910, 0] as const;
 const PIECE_NAMES: Record<PieceSymbol, string> = {
@@ -1085,13 +1084,13 @@ export class RacingKingsSearcher {
 
   search(fen: string, options: RacingKingsSearchOptions): RacingKingsSearchOutput {
     const startTs = performance.now();
-    const softBudgetMs = Math.min(
-      DEFAULT_HARD_CAP_MS - 150,
-      Math.max(50, options.softBudgetMs ?? DEFAULT_SOFT_BUDGET_MS)
-    );
     const hardCapMs = Math.min(
-      DEFAULT_HARD_CAP_MS,
-      Math.max(softBudgetMs, options.hardCapMs ?? DEFAULT_HARD_CAP_MS)
+      HARD_WATCHDOG_MS,
+      Math.max(100, options.hardCapMs ?? HARD_WATCHDOG_MS)
+    );
+    const softBudgetMs = Math.min(
+      hardCapMs - 80,
+      Math.max(50, options.softBudgetMs ?? MAIN_SEARCH_BUDGET_MS)
     );
     this.softDeadlineTs = startTs + softBudgetMs;
     this.hardDeadlineTs = startTs + hardCapMs;
@@ -1106,6 +1105,21 @@ export class RacingKingsSearcher {
     const status = getRacingKingsStatus(fen, state.whiteOnEighth);
     const isUserTurn = state.turn === options.userColor;
     const sign = state.turn === options.userColor ? 1 : -1;
+
+    if (!isUserTurn) {
+      // Strictly NEVER calculate or suggest moves on the opponent's turn
+      return {
+        depth: 0,
+        nodes: 0,
+        elapsedMs: Math.round(performance.now() - startTs),
+        evalCpForUser: evalBreakdown.scoreSideToMoveCp * sign,
+        winInPliesForUser: null,
+        pvLines: [],
+        bestMove: null,
+        pureBestMove: null,
+        evalBreakdown,
+      };
+    }
 
     if (status.isGameOver) {
       const terminalCp =
@@ -1827,7 +1841,7 @@ export class RacingKingsWorkerClient {
       userColor: meta.userColor,
       turn: meta.turn,
       depth: output.depth,
-      elapsedMs: Math.min(DEFAULT_HARD_CAP_MS, Math.max(1, output.elapsedMs)),
+      elapsedMs: Math.min(HARD_WATCHDOG_MS, Math.max(1, output.elapsedMs)),
       isSearching: false,
       multiThreaded: false,
       evalCpForUser: output.evalCpForUser,
@@ -1889,6 +1903,28 @@ export class RacingKingsWorkerClient {
     }
 
     const isUserTurn = state.turn === userColor;
+    if (!isUserTurn) {
+      // Strict Single-Side Isolation: never search or recommend moves on opponent's turn
+      const evalBreakdown = evaluateRacingKingsPosition(state);
+      onUpdate({
+        fen,
+        userColor,
+        turn: state.turn,
+        depth: 0,
+        elapsedMs: 0,
+        isSearching: false,
+        multiThreaded: false,
+        evalCpForUser: -evalBreakdown.scoreSideToMoveCp,
+        mateInForUser: null,
+        bestMove: null,
+        pureBestMove: null,
+        opponentThreatMove: null,
+        pvLines: [],
+        engineName: 'racing_kings',
+      });
+      return;
+    }
+
     const startTs = performance.now();
 
     this.currentMeta = {
@@ -1918,13 +1954,13 @@ export class RacingKingsWorkerClient {
       engineName: 'racing_kings',
     });
 
-    const softBudgetMs = isUserTurn ? DEFAULT_SOFT_BUDGET_MS : OPPONENT_EVAL_BUDGET_MS;
-    const hardCapMs = isUserTurn ? DEFAULT_HARD_CAP_MS : OPPONENT_EVAL_BUDGET_MS + 160;
+    const softBudgetMs = MAIN_SEARCH_BUDGET_MS;
+    const hardCapMs = HARD_WATCHDOG_MS;
 
     return new Promise<void>((resolve) => {
       this.pendingResolve = resolve;
 
-      // 2.0-second hard watchdog safety cap
+      // 1.2-second hard watchdog safety cap for 3+2 Blitz
       this.hardWatchdog = setTimeout(() => {
         if (this.activeRunId !== runId || !this.currentMeta) return;
         const searcher = this.fallbackSearcher ?? new RacingKingsSearcher();

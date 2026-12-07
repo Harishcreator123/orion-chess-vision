@@ -8,13 +8,26 @@ import {
   RACING_KINGS_INITIAL_FEN,
 } from '../src/engine/racingKingsRules';
 import {
+  HARD_WATCHDOG_MS as RK_HARD_WATCHDOG_MS,
+  MAIN_SEARCH_BUDGET_MS as RK_MAIN_SEARCH_BUDGET_MS,
   RACING_KINGS_WIN_SCORE,
   RacingKingsSearcher,
   RacingKingsWorkerClient,
   selectRacingKingsOpeningVarietyMove,
 } from '../src/engine/racingKingsEngine';
+import {
+  HARD_WATCHDOG_MS as SF_HARD_WATCHDOG_MS,
+  MAIN_ANALYSIS_BUDGET_MS as SF_MAIN_ANALYSIS_BUDGET_MS,
+  StockfishWorkerClient,
+  type EngineAnalysisResult,
+  type EnginePvLine,
+} from '../src/engine/stockfishService';
 import { scanRacingKingsThreats } from '../src/engine/tacticalAnalyzer';
-import type { EngineAnalysisResult, EnginePvLine } from '../src/engine/stockfishService';
+import {
+  announceChessMove,
+  formatChessMoveForSpeech,
+  selectCommandingVoice,
+} from '../src/utils/voiceAnnouncer';
 
 describe('Lichess Racing Kings Rules Engine', () => {
   it('loads the exact starting FEN and enforces strict no-check legality (21 legal opening moves)', () => {
@@ -167,34 +180,73 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     expect(out3.evalCpForUser).toBe(0);
   });
 
-  it('completes opening blitz search within 2.0s hard cap and withholds recommendations on Opponent turn', async () => {
+  it('completes opening blitz search under 1.3s (900ms budget / 1200ms cap) and enforces strict single-side isolation', async () => {
+    expect(RK_MAIN_SEARCH_BUDGET_MS).toBe(900);
+    expect(RK_HARD_WATCHDOG_MS).toBe(1200);
+    expect(SF_MAIN_ANALYSIS_BUDGET_MS).toBe(1400);
+    expect(SF_HARD_WATCHDOG_MS).toBe(1700);
+
     const searcher = new RacingKingsSearcher();
     const t0 = performance.now();
     const out = searcher.search(RACING_KINGS_INITIAL_FEN, {
       userColor: 'w',
-      softBudgetMs: 1200,
-      hardCapMs: 1800,
     });
     const wallMs = performance.now() - t0;
 
-    expect(wallMs).toBeLessThan(2000);
+    expect(wallMs).toBeLessThan(1300);
     expect(out.depth).toBeGreaterThanOrEqual(3);
     expect(out.bestMove).not.toBeNull();
     expect(out.pvLines.length).toBeGreaterThanOrEqual(1);
 
-    // Verify client never emits move recommendations on Opponent's turn
-    const client = new RacingKingsWorkerClient();
-    const snapshots: EngineAnalysisResult[] = [];
-    // Turn is 'w', userColor is 'b' -> Opponent's turn!
-    await client.analyzePosition(RACING_KINGS_INITIAL_FEN, 'b', (snap) => {
-      snapshots.push(snap);
+    // Searcher refuses to compute opponent moves (White turn when user is Black)
+    const oppTurnOut = searcher.search(RACING_KINGS_INITIAL_FEN, {
+      userColor: 'b',
     });
-    const finalSnap = snapshots[snapshots.length - 1];
-    expect(finalSnap.isSearching).toBe(false);
-    expect(finalSnap.bestMove).toBeNull();
-    expect(finalSnap.pureBestMove).toBeNull();
-    expect(finalSnap.pvLines).toHaveLength(0);
-    client.dispose();
+    expect(oppTurnOut.nodes).toBe(0);
+    expect(oppTurnOut.bestMove).toBeNull();
+    expect(oppTurnOut.pureBestMove).toBeNull();
+    expect(oppTurnOut.pvLines).toHaveLength(0);
+
+    // Client never emits move recommendations on Opponent's turn (both Black-user on White-turn & White-user on Black-turn)
+    const rkClient = new RacingKingsWorkerClient();
+    const blackUserWhiteTurnSnaps: EngineAnalysisResult[] = [];
+    await rkClient.analyzePosition(RACING_KINGS_INITIAL_FEN, 'b', (snap) => {
+      blackUserWhiteTurnSnaps.push(snap);
+    });
+    const lastBlk = blackUserWhiteTurnSnaps[blackUserWhiteTurnSnaps.length - 1];
+    expect(lastBlk.isSearching).toBe(false);
+    expect(lastBlk.bestMove).toBeNull();
+    expect(lastBlk.pureBestMove).toBeNull();
+    expect(lastBlk.pvLines).toHaveLength(0);
+
+    const afterWhiteMove = applyRacingKingsMove(RACING_KINGS_INITIAL_FEN, 'h2g3');
+    const whiteUserBlackTurnSnaps: EngineAnalysisResult[] = [];
+    await rkClient.analyzePosition(afterWhiteMove.fen, 'w', (snap) => {
+      whiteUserBlackTurnSnaps.push(snap);
+    });
+    const lastWht = whiteUserBlackTurnSnaps[whiteUserBlackTurnSnaps.length - 1];
+    expect(lastWht.isSearching).toBe(false);
+    expect(lastWht.bestMove).toBeNull();
+    expect(lastWht.pureBestMove).toBeNull();
+    expect(lastWht.pvLines).toHaveLength(0);
+    rkClient.dispose();
+
+    // Standard Chess Stockfish client also strictly withholds opponent-turn search/recommendations
+    const sfClient = new StockfishWorkerClient();
+    const sfSnaps: EngineAnalysisResult[] = [];
+    await sfClient.analyzePosition(
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      'b',
+      (snap) => {
+        sfSnaps.push(snap);
+      }
+    );
+    const sfLast = sfSnaps[sfSnaps.length - 1];
+    expect(sfLast.isSearching).toBe(false);
+    expect(sfLast.bestMove).toBeNull();
+    expect(sfLast.pureBestMove).toBeNull();
+    expect(sfLast.pvLines).toHaveLength(0);
+    sfClient.dispose();
   });
 
   it('applies light early-move variety on plies 1-8 and locks #1 when race is sharp', () => {
@@ -285,5 +337,108 @@ describe('Racing Kings Red Attack & Rank 7/8 Blockade Scanner', () => {
     expect(dangerMap.get('b8')?.isBlockedFinishSquare).toBe(true);
     expect(dangerMap.get('e7')?.isBlockedFinishSquare).toBe(true);
     expect(dangerMap.get('e2')?.isAttacked).toBe(true);
+  });
+});
+
+describe('Voice Move Announcer Formatting & Voice Selection', () => {
+  it('formats chess and Racing Kings SAN commands clearly for SpeechSynthesis', () => {
+    expect(formatChessMoveForSpeech('Ke3')).toBe('King to E 3');
+    expect(formatChessMoveForSpeech('Nxf3')).toBe('Knight takes F 3');
+    expect(formatChessMoveForSpeech('Ra7')).toBe('Rook to A 7');
+    expect(formatChessMoveForSpeech('Kh8')).toBe('King to H 8, Finish!');
+    expect(formatChessMoveForSpeech('Kh8', { variant: 'standard' })).toBe('King to H 8');
+    expect(formatChessMoveForSpeech('O-O')).toBe('Castle kingside');
+    expect(formatChessMoveForSpeech('O-O-O')).toBe('Castle queenside');
+    expect(formatChessMoveForSpeech('Nbd2')).toBe('Knight B to D 2');
+    expect(formatChessMoveForSpeech('e8=Q+', { variant: 'standard' })).toBe(
+      'Pawn to E 8, promote to Queen, Check!'
+    );
+  });
+
+  it('prioritizes bold authoritative English voices like Microsoft David and Google UK English Male', () => {
+    const mockVoices = [
+      { name: 'Google français', lang: 'fr-FR' },
+      { name: 'Microsoft Zira - English (United States)', lang: 'en-US' },
+      { name: 'Google UK English Male', lang: 'en-GB' },
+      { name: 'Microsoft David - English (United States)', lang: 'en-US' },
+    ] as unknown as SpeechSynthesisVoice[];
+
+    expect(selectCommandingVoice(mockVoices)?.name).toContain('Microsoft David');
+
+    const withoutDavid = mockVoices.filter((v) => !v.name.includes('David'));
+    expect(selectCommandingVoice(withoutDavid)?.name).toBe('Google UK English Male');
+  });
+
+  it('cancels prior speech and speaks bold commanding utterance (volume 1.0, pitch 0.88, rate 1.05)', () => {
+    const calls: string[] = [];
+    const spokenUtterances: Array<{
+      text: string;
+      volume: number;
+      pitch: number;
+      rate: number;
+      voice: unknown;
+    }> = [];
+
+    const davidVoice = {
+      name: 'Microsoft David - English (United States)',
+      lang: 'en-US',
+    };
+
+    const origWindow = globalThis.window;
+    const origUtterance = globalThis.SpeechSynthesisUtterance;
+
+    class MockUtterance {
+      text: string;
+      volume = 1;
+      pitch = 1;
+      rate = 1;
+      lang = '';
+      voice: unknown = null;
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+
+    (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = MockUtterance;
+    (globalThis as Record<string, unknown>).window = {
+      speechSynthesis: {
+        paused: false,
+        speaking: false,
+        getVoices: () => [davidVoice],
+        cancel: () => {
+          calls.push('cancel');
+        },
+        resume: () => {
+          calls.push('resume');
+        },
+        speak: (u: MockUtterance) => {
+          calls.push('speak');
+          spokenUtterances.push({
+            text: u.text,
+            volume: u.volume,
+            pitch: u.pitch,
+            rate: u.rate,
+            voice: u.voice,
+          });
+        },
+      },
+    };
+
+    try {
+      const phrase = announceChessMove('Nxf3');
+      expect(phrase).toBe('Knight takes F 3');
+      expect(calls).toEqual(['cancel', 'speak']);
+      expect(spokenUtterances).toHaveLength(1);
+      expect(spokenUtterances[0]).toMatchObject({
+        text: 'Knight takes F 3',
+        volume: 1.0,
+        pitch: 0.88,
+        rate: 1.05,
+        voice: davidVoice,
+      });
+    } finally {
+      (globalThis as Record<string, unknown>).window = origWindow;
+      (globalThis as Record<string, unknown>).SpeechSynthesisUtterance = origUtterance;
+    }
   });
 });

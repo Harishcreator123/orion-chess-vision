@@ -14,6 +14,8 @@ import {
   Sparkles,
   Swords,
   Undo2,
+  Volume2,
+  VolumeX,
   Zap,
 } from 'lucide-react';
 import type { Color, Move } from 'chess.js';
@@ -30,7 +32,7 @@ import type {
 } from '../engine/stockfishService';
 import type { TacticalScanResult } from '../engine/tacticalAnalyzer';
 import { formatEvalLabel } from '../engine/uciParser';
-import type { PersistentArrow } from './ChessBoard';
+import { formatChessMoveForSpeech } from '../utils/voiceAnnouncer';
 
 export interface MatchOutcome {
   kind: RacingKingsGameStatus | 'checkmate' | 'resignation' | 'draw';
@@ -53,13 +55,15 @@ interface TacticalSidebarProps {
   activeBestMove: EngineBestMove | null;
   playstyleMode: EnginePlaystyleMode;
   onTogglePlaystyle: () => void;
-  persistentArrow: PersistentArrow | null;
   latestMoveGrade: MoveGradeInfo | null;
   greatOrBestCount: number;
   tacticalScan: TacticalScanResult;
   engineReady: boolean;
   engineError: string | null;
   matchOutcome?: MatchOutcome | null;
+  voiceEnabled: boolean;
+  onToggleVoice: () => void;
+  onReplayVoice: () => void;
 }
 
 function evalToBarPercent(cp: number | null, mateIn: number | null): number {
@@ -103,16 +107,20 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
   activeBestMove,
   playstyleMode,
   onTogglePlaystyle,
-  persistentArrow,
   latestMoveGrade,
   greatOrBestCount,
   tacticalScan,
   engineReady,
   engineError,
   matchOutcome,
+  voiceEnabled,
+  onToggleVoice,
+  onReplayVoice,
 }) => {
   const isRacingKings = gameMode === 'racing_kings';
   const isUserTurn = turn === userColor;
+  const userSideLabel = userColor === 'w' ? 'White' : 'Black';
+  const opponentSideLabel = userColor === 'w' ? 'Black' : 'White';
   const isDeepSearching = isUserTurn && Boolean(engineResult?.isSearching);
 
   const evalLabel =
@@ -157,7 +165,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
     });
   }
 
-  const budgetDivisor = isRacingKings ? 1600 : 4200;
+  const budgetDivisor = isRacingKings ? 900 : 1400;
   const analysisPct = engineResult?.isSearching
     ? Math.min(96, Math.max(10, Math.round((engineResult.elapsedMs / budgetDivisor) * 100)))
     : 100;
@@ -187,8 +195,8 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               </h2>
               <p className="text-[11px] text-slate-400">
                 {isRacingKings
-                  ? 'Alpha-Beta + Zobrist + BFS • ≤2.0s Blitz'
-                  : 'Stockfish 19 WASM • MultiPV 4 • <5s Budget'}
+                  ? 'Alpha-Beta + Zobrist + BFS • ≤1.2s Blitz'
+                  : 'Stockfish 19 WASM • MultiPV 4 • 1.4s Blitz'}
               </p>
             </div>
           </div>
@@ -330,59 +338,87 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-emerald-300 uppercase">
               <Sparkles className="h-3.5 w-3.5" />
-              {isUserTurn ? 'Best Move & Purpose' : "Awaiting Opponent's Move"}
+              {isUserTurn
+                ? `Best Move (${userSideLabel})`
+                : `Awaiting Opponent (${opponentSideLabel}) Move...`}
             </div>
 
-            <button
-              type="button"
-              onClick={onTogglePlaystyle}
-              title={
-                isRacingKings
-                  ? 'Toggle between early-ply variety (plies 1-8) and strict PV #1 sprint'
-                  : 'Toggle between Expert Humanized (Anti-Pattern) multi-PV selector and Pure 3500+ Engine PV #1'
-              }
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
-                playstyleMode === 'humanized'
-                  ? 'border-violet-400/45 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
-                  : 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
-              }`}
-            >
-              {playstyleMode === 'humanized' ? (
-                <>
-                  <Brain className="h-3 w-3 text-cyan-300" />
-                  {isRacingKings ? 'Blitz + Early Variety' : 'Expert Humanized (Anti-Pattern)'}
-                </>
-              ) : (
-                <>
-                  <Cpu className="h-3 w-3 text-emerald-300" />
-                  {isRacingKings ? 'Pure Race PV #1' : 'Pure 3500+ Engine'}
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleVoice}
+                title={voiceEnabled ? 'Mute voice callouts' : 'Enable bold voice callouts'}
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
+                  voiceEnabled
+                    ? 'border-cyan-400/45 bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30'
+                    : 'border-white/15 bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {voiceEnabled ? (
+                  <>
+                    <Volume2 className="h-3 w-3 text-cyan-300" />
+                    Voice ON
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-3 w-3" />
+                    Voice OFF
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={!isUserTurn || !activeBestMove || Boolean(matchOutcome)}
+                onClick={onReplayVoice}
+                title="Replay spoken move command"
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Volume2 className="h-3 w-3" />
+                Replay
+              </button>
+
+              <button
+                type="button"
+                onClick={onTogglePlaystyle}
+                title={
+                  isRacingKings
+                    ? 'Toggle between early-ply variety (plies 1-8) and strict PV #1 sprint'
+                    : 'Toggle between Expert Humanized (Anti-Pattern) multi-PV selector and Pure 3500+ Engine PV #1'
+                }
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
+                  playstyleMode === 'humanized'
+                    ? 'border-violet-400/45 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
+                    : 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                }`}
+              >
+                {playstyleMode === 'humanized' ? (
+                  <>
+                    <Brain className="h-3 w-3 text-cyan-300" />
+                    {isRacingKings ? 'Blitz + Early Variety' : 'Expert Humanized (Anti-Pattern)'}
+                  </>
+                ) : (
+                  <>
+                    <Cpu className="h-3 w-3 text-emerald-300" />
+                    {isRacingKings ? 'Pure Race PV #1' : 'Pure 3500+ Engine'}
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {!isUserTurn && !matchOutcome ? (
             <div className="space-y-2.5">
               <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 p-3 text-xs text-amber-100">
                 <div className="font-semibold text-amber-200">
-                  Awaiting Opponent&apos;s Move
+                  Awaiting Opponent ({opponentSideLabel}) Move...
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
                   {isRacingKings
-                    ? 'Engine recommendations are strictly reserved for your side. Only active opponent attacks and blocked Rank 7/8 squares are highlighted in red until the opponent plays.'
-                    : 'Engine recommendations are strictly reserved for your side. Stockfish 19 will run silent MultiPV 4 analysis once the opponent plays.'}
+                    ? `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Active opponent attacks and blocked Rank 7/8 squares are shown in red while waiting for ${opponentSideLabel}.`
+                    : `Move arrows and voice callouts are strictly locked to ${userSideLabel} only. Stockfish 19 (1.4s blitz) runs only once ${opponentSideLabel} moves.`}
                 </p>
               </div>
-              {persistentArrow && persistentArrow.phase === 'locked' && (
-                <div className="flex items-center justify-between rounded-lg border border-cyan-400/25 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] text-cyan-200">
-                  <span>
-                    Locked Arrow:{' '}
-                    <strong className="font-mono">{persistentArrow.san}</strong> (
-                    {persistentArrow.from}→{persistentArrow.to})
-                  </span>
-                  <span className="text-[10px] text-cyan-300/85">Locked</span>
-                </div>
-              )}
             </div>
           ) : matchOutcome ? (
             <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-xs font-medium text-amber-200">
@@ -432,20 +468,27 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               </div>
               <p className="text-[11px] text-slate-400">
                 {isRacingKings
-                  ? '1.6s search budget / 2.0s hard cap. Locking 1 emerald/cyan arrow on completion…'
-                  : 'Silent MultiPV 4 evaluation (<5s). Locking 1 optimal arrow on completion…'}
+                  ? '900ms blitz search / 1.2s hard cap. Locking 1 emerald/cyan arrow & voice callout…'
+                  : '1.4s blitz MultiPV 4 evaluation (1.7s cap). Locking 1 optimal arrow & voice callout…'}
               </p>
             </div>
           ) : activeBestMove ? (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2">
-                <div className="flex items-baseline gap-2.5">
-                  <span className="font-mono text-xl font-bold text-white">
-                    {activeBestMove.san}
-                  </span>
-                  <span className="font-mono text-xs text-emerald-300">
-                    {activeBestMove.from} → {activeBestMove.to}
-                  </span>
+                <div>
+                  <div className="flex items-baseline gap-2.5">
+                    <span className="font-mono text-xl font-bold text-white">
+                      {activeBestMove.san}
+                    </span>
+                    <span className="font-mono text-xs text-emerald-300">
+                      {activeBestMove.from} → {activeBestMove.to}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[10px] font-medium text-cyan-200/85">
+                    Callout: &ldquo;
+                    {formatChessMoveForSpeech(activeBestMove.san, { variant: gameMode })}
+                    &rdquo;
+                  </div>
                 </div>
                 <span className="rounded-md bg-emerald-400/15 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-emerald-200 uppercase">
                   {activeBestMove.chosenMultiPv && activeBestMove.chosenMultiPv > 1

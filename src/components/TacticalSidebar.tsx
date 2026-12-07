@@ -8,6 +8,7 @@ import {
   Cpu,
   Crosshair,
   Eye,
+  Flag,
   Redo2,
   ShieldAlert,
   Sparkles,
@@ -18,6 +19,11 @@ import {
 import type { Color, Move } from 'chess.js';
 import type { MoveGradeInfo } from '../engine/moveGrading';
 import type {
+  GameVariant,
+  RacingKingsGameStatus,
+  RacingKingsMove,
+} from '../engine/racingKingsRules';
+import type {
   EngineAnalysisResult,
   EngineBestMove,
   EnginePlaystyleMode,
@@ -26,10 +32,17 @@ import type { TacticalScanResult } from '../engine/tacticalAnalyzer';
 import { formatEvalLabel } from '../engine/uciParser';
 import type { PersistentArrow } from './ChessBoard';
 
+export interface MatchOutcome {
+  kind: RacingKingsGameStatus | 'checkmate' | 'resignation' | 'draw';
+  winner: Color | null;
+  isDraw: boolean;
+}
+
 interface TacticalSidebarProps {
+  gameMode: GameVariant;
   userColor: Color;
   turn: Color;
-  fullTimelineMoves: Move[];
+  fullTimelineMoves: Array<Move | RacingKingsMove>;
   activePly: number;
   canUndo: boolean;
   canRedo: boolean;
@@ -46,6 +59,7 @@ interface TacticalSidebarProps {
   tacticalScan: TacticalScanResult;
   engineReady: boolean;
   engineError: string | null;
+  matchOutcome?: MatchOutcome | null;
 }
 
 function evalToBarPercent(cp: number | null, mateIn: number | null): number {
@@ -58,7 +72,24 @@ function evalToBarPercent(cp: number | null, mateIn: number | null): number {
   return Math.round(pct);
 }
 
+function formatVariantEvalLabel(
+  cp: number | null,
+  mateIn: number | null,
+  isRacingKings: boolean
+): string {
+  if (!isRacingKings) return formatEvalLabel(cp, mateIn);
+  if (mateIn !== null) {
+    if (mateIn === 0) {
+      return (cp ?? 0) >= 0 ? '+WIN' : '-LOSS';
+    }
+    const moves = Math.max(1, Math.ceil(Math.abs(mateIn) / 2));
+    return mateIn > 0 ? `+W${moves}` : `-L${moves}`;
+  }
+  return formatEvalLabel(cp, null);
+}
+
 export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
+  gameMode,
   userColor,
   turn,
   fullTimelineMoves,
@@ -78,18 +109,32 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
   tacticalScan,
   engineReady,
   engineError,
+  matchOutcome,
 }) => {
+  const isRacingKings = gameMode === 'racing_kings';
   const isUserTurn = turn === userColor;
   const isDeepSearching = isUserTurn && Boolean(engineResult?.isSearching);
 
-  const evalLabel = engineResult && !engineResult.isSearching
-    ? formatEvalLabel(engineResult.evalCpForUser, engineResult.mateInForUser)
-    : isDeepSearching
-      ? '…'
-      : '0.00';
-  const barPct = engineResult && !engineResult.isSearching
-    ? evalToBarPercent(engineResult.evalCpForUser, engineResult.mateInForUser)
-    : 50;
+  const evalLabel =
+    engineResult && !engineResult.isSearching
+      ? formatVariantEvalLabel(
+          engineResult.evalCpForUser,
+          engineResult.mateInForUser,
+          isRacingKings
+        )
+      : isDeepSearching
+        ? '…'
+        : '0.00';
+
+  const barPct =
+    engineResult && !engineResult.isSearching
+      ? evalToBarPercent(engineResult.evalCpForUser, engineResult.mateInForUser)
+      : 50;
+
+  const raceTel = tacticalScan.raceTelemetry;
+  const blockedRankCount = raceTel
+    ? raceTel.blockedRank8Squares.length + raceTel.blockedRank7Squares.length
+    : 0;
 
   const totalThreatCount =
     tacticalScan.pins.length +
@@ -99,8 +144,8 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
 
   const movePairs: Array<{
     moveNum: number;
-    white?: { move: Move; ply: number };
-    black?: { move: Move; ply: number };
+    white?: { move: Move | RacingKingsMove; ply: number };
+    black?: { move: Move | RacingKingsMove; ply: number };
   }> = [];
   for (let i = 0; i < fullTimelineMoves.length; i += 2) {
     movePairs.push({
@@ -112,9 +157,14 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
     });
   }
 
+  const budgetDivisor = isRacingKings ? 1600 : 4200;
   const analysisPct = engineResult?.isSearching
-    ? Math.min(96, Math.max(10, Math.round((engineResult.elapsedMs / 4200) * 100)))
+    ? Math.min(96, Math.max(10, Math.round((engineResult.elapsedMs / budgetDivisor) * 100)))
     : 100;
+
+  const totalAlerts = isRacingKings
+    ? Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length, blockedRankCount)
+    : Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length);
 
   return (
     <aside className="glass-panel flex h-full flex-col overflow-hidden rounded-2xl">
@@ -122,15 +172,23 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
       <div className="border-b border-white/10 px-4 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-400/30 bg-emerald-500/15 text-emerald-300">
-              <Cpu className="h-4 w-4" />
+            <div
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
+                isRacingKings
+                  ? 'border-amber-400/35 bg-amber-500/15 text-amber-300'
+                  : 'border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
+              }`}
+            >
+              {isRacingKings ? <Flag className="h-4 w-4" /> : <Cpu className="h-4 w-4" />}
             </div>
             <div>
               <h2 className="text-sm font-semibold tracking-tight text-white">
-                Tactical Intelligence
+                {isRacingKings ? 'Racing Kings Intelligence' : 'Tactical Intelligence'}
               </h2>
               <p className="text-[11px] text-slate-400">
-                Stockfish 19 WASM • MultiPV 4 • &lt;5s Budget
+                {isRacingKings
+                  ? 'Alpha-Beta + Zobrist + BFS • ≤2.0s Blitz'
+                  : 'Stockfish 19 WASM • MultiPV 4 • <5s Budget'}
               </p>
             </div>
           </div>
@@ -155,12 +213,14 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
         <div className="mt-3">
           <div className="mb-1 flex items-center justify-between text-[11px]">
             <span className="font-medium text-slate-300">
-              Position Evaluation (Your Side)
+              {isRacingKings
+                ? 'Race Advantage (Your Side)'
+                : 'Position Evaluation (Your Side)'}
             </span>
             <div className="flex items-center gap-2 tabular-nums">
               {engineResult && (
                 <span className="text-slate-400">
-                  D{engineResult.depth} • {(engineResult.elapsedMs / 1000).toFixed(1)}s
+                  D{engineResult.depth} • {(engineResult.elapsedMs / 1000).toFixed(2)}s
                   {engineResult.isSearching ? '…' : ''}
                 </span>
               )}
@@ -184,6 +244,38 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
             <div className="absolute top-0 bottom-0 left-1/2 w-[1.5px] -translate-x-1/2 bg-white/40" />
           </div>
         </div>
+
+        {/* Racing Kings BFS King-Path & Rank 8 Equalizer Status */}
+        {isRacingKings && raceTel && (
+          <div className="mt-2.5 space-y-1.5">
+            <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+              <div className="flex items-center justify-between rounded-lg border border-emerald-400/20 bg-emerald-500/10 px-2.5 py-1">
+                <span className="text-slate-300">Your King Path</span>
+                <span className="font-mono font-bold text-emerald-300 tabular-nums">
+                  {raceTel.userSafeSteps >= 99
+                    ? 'Blocked'
+                    : `${raceTel.userSafeSteps} step${raceTel.userSafeSteps === 1 ? '' : 's'}`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between rounded-lg border border-amber-400/20 bg-amber-500/10 px-2.5 py-1">
+                <span className="text-slate-300">Opp King Path</span>
+                <span className="font-mono font-bold text-amber-300 tabular-nums">
+                  {raceTel.opponentSafeSteps >= 99
+                    ? 'Blocked'
+                    : `${raceTel.opponentSafeSteps} step${raceTel.opponentSafeSteps === 1 ? '' : 's'}`}
+                </span>
+              </div>
+            </div>
+
+            {raceTel.whiteOnEighth && !matchOutcome && (
+              <div className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100">
+                {userColor === 'b'
+                  ? 'White reached Rank 8! Play a Rank 8 King move now to force the Equalizer Draw.'
+                  : 'White is on Rank 8 — awaiting Black’s Equalizer attempt.'}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Scrollable Intelligence Feed */}
@@ -233,7 +325,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
           </section>
         )}
 
-        {/* Section 1: Best Move & Purpose (User Side Only — Silent <5s MultiPV 4 + Playstyle Toggle) */}
+        {/* Section 1: Best Move & Purpose (User Side Only) */}
         <section className="glass-subcard rounded-xl p-3.5">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-emerald-300 uppercase">
@@ -244,7 +336,11 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
             <button
               type="button"
               onClick={onTogglePlaystyle}
-              title="Toggle between Expert Humanized (Anti-Pattern) multi-PV selector and Pure 3500+ Engine PV #1"
+              title={
+                isRacingKings
+                  ? 'Toggle between early-ply variety (plies 1-8) and strict PV #1 sprint'
+                  : 'Toggle between Expert Humanized (Anti-Pattern) multi-PV selector and Pure 3500+ Engine PV #1'
+              }
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition ${
                 playstyleMode === 'humanized'
                   ? 'border-violet-400/45 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
@@ -254,25 +350,27 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               {playstyleMode === 'humanized' ? (
                 <>
                   <Brain className="h-3 w-3 text-cyan-300" />
-                  Expert Humanized (Anti-Pattern)
+                  {isRacingKings ? 'Blitz + Early Variety' : 'Expert Humanized (Anti-Pattern)'}
                 </>
               ) : (
                 <>
                   <Cpu className="h-3 w-3 text-emerald-300" />
-                  Pure 3500+ Engine
+                  {isRacingKings ? 'Pure Race PV #1' : 'Pure 3500+ Engine'}
                 </>
               )}
             </button>
           </div>
 
-          {!isUserTurn ? (
+          {!isUserTurn && !matchOutcome ? (
             <div className="space-y-2.5">
               <div className="rounded-lg border border-amber-400/25 bg-amber-500/10 p-3 text-xs text-amber-100">
                 <div className="font-semibold text-amber-200">
                   Awaiting Opponent&apos;s Move
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
-                  Engine recommendations are strictly reserved for your side. Stockfish 19 will run silent MultiPV 4 analysis once the opponent plays.
+                  {isRacingKings
+                    ? 'Engine recommendations are strictly reserved for your side. Only active opponent attacks and blocked Rank 7/8 squares are highlighted in red until the opponent plays.'
+                    : 'Engine recommendations are strictly reserved for your side. Stockfish 19 will run silent MultiPV 4 analysis once the opponent plays.'}
                 </p>
               </div>
               {persistentArrow && persistentArrow.phase === 'locked' && (
@@ -286,9 +384,25 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 </div>
               )}
             </div>
+          ) : matchOutcome ? (
+            <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-xs font-medium text-amber-200">
+              {matchOutcome.kind === 'equalizer_draw'
+                ? 'Equalizer Draw — both Kings reached Rank 8. Start a New Match or Undo.'
+                : matchOutcome.kind === 'white_win'
+                  ? 'White reached the 8th Rank finish line first. Start a New Match or Undo.'
+                  : matchOutcome.kind === 'black_win'
+                    ? 'Black reached the 8th Rank finish line first. Start a New Match or Undo.'
+                    : matchOutcome.kind === 'checkmate'
+                      ? 'Checkmate on board. Start a new match or Undo to continue.'
+                      : matchOutcome.kind === 'resignation'
+                        ? 'Opponent resigned. Start a New Match or Undo.'
+                        : 'Game drawn. Start a New Match or Undo to continue.'}
+            </div>
           ) : !engineReady && !engineResult ? (
             <p className="text-xs text-slate-400">
-              Initializing Stockfish 19 NNUE Web Worker…
+              {isRacingKings
+                ? 'Initializing Racing Kings Alpha-Beta Worker…'
+                : 'Initializing Stockfish 19 NNUE Web Worker…'}
             </p>
           ) : tacticalScan.isCheckmate ? (
             <div className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-2.5 text-xs font-medium text-amber-200">
@@ -303,11 +417,11 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-200">
                   <Activity className="h-3.5 w-3.5 animate-pulse text-emerald-300" />
-                  Deep Analysis Running...
+                  {isRacingKings ? 'Blitz Race Search Running...' : 'Deep Analysis Running...'}
                 </span>
                 <span className="font-mono text-[11px] text-slate-300 tabular-nums">
                   D{engineResult?.depth ?? 0} •{' '}
-                  {((engineResult?.elapsedMs ?? 0) / 1000).toFixed(1)}s
+                  {((engineResult?.elapsedMs ?? 0) / 1000).toFixed(2)}s
                 </span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
@@ -317,7 +431,9 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                 />
               </div>
               <p className="text-[11px] text-slate-400">
-                Silent MultiPV 4 evaluation (&lt;5s). Locking 1 optimal arrow on completion…
+                {isRacingKings
+                  ? '1.6s search budget / 2.0s hard cap. Locking 1 emerald/cyan arrow on completion…'
+                  : 'Silent MultiPV 4 evaluation (<5s). Locking 1 optimal arrow on completion…'}
               </p>
             </div>
           ) : activeBestMove ? (
@@ -359,7 +475,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               {engineResult && engineResult.pvLines.length > 0 && (
                 <div className="space-y-1 border-t border-white/10 pt-2">
                   <div className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                    MultiPV 4 Engine Lines
+                    {isRacingKings ? 'Top Racing Kings Lines' : 'MultiPV 4 Engine Lines'}
                   </div>
                   {engineResult.pvLines.map((pv) => {
                     const isSelectedLine =
@@ -379,7 +495,11 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
                           {pv.sanLine.join(' ')}
                         </span>
                         <span className="shrink-0 font-mono font-semibold text-cyan-300 tabular-nums">
-                          {formatEvalLabel(pv.evalCpForUser, pv.mateInForUser)}
+                          {formatVariantEvalLabel(
+                            pv.evalCpForUser,
+                            pv.mateInForUser,
+                            isRacingKings
+                          )}
                         </span>
                       </div>
                     );
@@ -392,29 +512,64 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
           )}
         </section>
 
-        {/* Section 2: Opponent Threat & Red Attack Scanner */}
+        {/* Section 2: Opponent Threat & Red Attack / Rank 7-8 Blockade Scanner */}
         <section className="glass-subcard rounded-xl p-3.5">
           <div className="mb-2.5 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wider text-red-300 uppercase">
               <ShieldAlert className="h-3.5 w-3.5 text-[#EF4444]" />
-              Enemy Attacks &amp; Pins
+              {isRacingKings ? 'Enemy Attacks & Rank 7/8 Blocks' : 'Enemy Attacks & Pins'}
             </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                totalThreatCount > 0 || tacticalScan.inCheck || tacticalScan.enemyAttackArrows.length > 0
+                totalAlerts > 0 || tacticalScan.inCheck
                   ? 'bg-red-500/20 text-red-300 ring-1 ring-red-500/40'
                   : 'bg-emerald-500/15 text-emerald-300'
               }`}
             >
               {tacticalScan.inCheck
                 ? 'CHECK!'
-                : totalThreatCount > 0 || tacticalScan.enemyAttackArrows.length > 0
-                  ? `${Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length)} Alert${Math.max(totalThreatCount, tacticalScan.enemyAttackArrows.length) === 1 ? '' : 's'}`
+                : totalAlerts > 0
+                  ? `${totalAlerts} Alert${totalAlerts === 1 ? '' : 's'}`
                   : 'Clear'}
             </span>
           </div>
 
           <div className="space-y-2">
+            {/* Blocked Rank 7 & 8 Finish Line Control (Racing Kings) */}
+            {isRacingKings && raceTel && (
+              <div className="rounded-lg border border-red-500/35 bg-red-950/30 p-2.5 text-[11px]">
+                <div className="flex items-center justify-between font-semibold text-red-200">
+                  <span>Rank 8 Finish Access</span>
+                  <span className="font-mono text-[10px] text-emerald-300">
+                    Open:{' '}
+                    {raceTel.openRank8Squares.length > 0
+                      ? raceTel.openRank8Squares.join(', ')
+                      : 'None'}
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
+                  <span className="text-red-300">
+                    Blocked Rank 8 ({raceTel.blockedRank8Squares.length}):
+                  </span>
+                  <span className="font-mono text-red-100">
+                    {raceTel.blockedRank8Squares.length > 0
+                      ? raceTel.blockedRank8Squares.join(', ')
+                      : 'None'}
+                  </span>
+                </div>
+                <div className="mt-0.5 flex flex-wrap gap-1 text-[10px]">
+                  <span className="text-rose-300">
+                    Blocked Rank 7 ({raceTel.blockedRank7Squares.length}):
+                  </span>
+                  <span className="font-mono text-rose-100">
+                    {raceTel.blockedRank7Squares.length > 0
+                      ? raceTel.blockedRank7Squares.join(', ')
+                      : 'None'}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {tacticalScan.inCheck && (
               <div className="flex items-start gap-2 rounded-lg border border-red-500/60 bg-red-500/20 p-2.5 text-xs text-red-100">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
@@ -427,7 +582,7 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               </div>
             )}
 
-            {/* Pins (Absolute & Relative) */}
+            {/* Pins */}
             {tacticalScan.pins.map((pin, idx) => (
               <div
                 key={`pin-${idx}`}
@@ -439,7 +594,11 @@ export const TacticalSidebar: React.FC<TacticalSidebarProps> = ({
               >
                 <div className="mb-0.5 flex items-center justify-between">
                   <span className="text-[10px] font-semibold tracking-wide text-red-300 uppercase">
-                    {pin.kind === 'absolute' ? 'Absolute Pin (King)' : 'Relative Pin'}
+                    {pin.kind === 'absolute'
+                      ? isRacingKings
+                        ? 'Movement Lock (King)'
+                        : 'Absolute Pin (King)'
+                      : 'Relative Pin'}
                   </span>
                   <span className="font-mono text-[11px] opacity-85">
                     {pin.pinnerSquare} ➔ {pin.pinnedSquare} ➔ {pin.targetSquare}

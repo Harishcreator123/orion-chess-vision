@@ -14,6 +14,7 @@ export interface MoveEffectEvent {
 
 interface BoardEffectsLayerProps {
   userColor: Color;
+  boardOrientation?: Color;
   moveEffect: MoveEffectEvent | null;
   victoryActive: boolean;
 }
@@ -155,9 +156,11 @@ function createSmokeSprite(
 
 export const BoardEffectsLayer: React.FC<BoardEffectsLayerProps> = ({
   userColor,
+  boardOrientation,
   moveEffect,
   victoryActive,
 }) => {
+  const effectiveOrientation = boardOrientation ?? userColor;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const particlesRef = useRef<Particle[]>([]);
   const smokePuffsRef = useRef<SmokePuff[]>([]);
@@ -711,8 +714,8 @@ export const BoardEffectsLayer: React.FC<BoardEffectsLayerProps> = ({
     const cx = width / 2;
     const cy = height / 2;
 
-    const a = squareToBoardFraction(moveEffect.from, userColor);
-    const b = squareToBoardFraction(moveEffect.to, userColor);
+    const a = squareToBoardFraction(moveEffect.from, effectiveOrientation);
+    const b = squareToBoardFraction(moveEffect.to, effectiveOrientation);
     const x1 = PADDING_PX + a.fx * boardW;
     const y1 = PADDING_PX + a.fy * boardH;
     const x2 = PADDING_PX + b.fx * boardW;
@@ -827,7 +830,7 @@ export const BoardEffectsLayer: React.FC<BoardEffectsLayerProps> = ({
     }
 
     ensureLoopRunning.current();
-  }, [moveEffect, userColor]);
+  }, [effectiveOrientation, moveEffect]);
 
   return (
     <canvas

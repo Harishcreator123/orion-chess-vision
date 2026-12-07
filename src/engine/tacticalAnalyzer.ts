@@ -1,4 +1,11 @@
 import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
+import {
+  computeShortestSafeKingPath,
+  getAttackedSquaresMask,
+  getRacingKingsStatus,
+  idxToSquare,
+  parseRacingKingsFen,
+} from './racingKingsRules';
 
 export type PieceCode = PieceSymbol;
 
@@ -69,7 +76,20 @@ export interface DangerSquareInfo {
   isHanging: boolean;
   isPinned: boolean;
   pinKind?: 'absolute' | 'relative';
+  isBlockedFinishSquare?: boolean;
   attackerCount: number;
+}
+
+export interface RacingKingsRaceTelemetry {
+  userSafeSteps: number;
+  opponentSafeSteps: number;
+  userClearSteps: number;
+  opponentClearSteps: number;
+  blockedRank8Squares: Square[];
+  blockedRank7Squares: Square[];
+  openRank8Squares: Square[];
+  whiteOnEighth: boolean;
+  blackCanEqualize: boolean;
 }
 
 export interface TacticalScanResult {
@@ -85,6 +105,7 @@ export interface TacticalScanResult {
   enemyAttackArrows: EnemyAttackArrow[];
   dangerSquares: DangerSquareInfo[];
   materialBalance: number; // positive = advantage for userColor
+  raceTelemetry?: RacingKingsRaceTelemetry;
 }
 
 const PIECE_VALUES: Record<PieceSymbol, number> = {
@@ -836,4 +857,462 @@ export function buildFlippedTurnFen(fen: string): string | null {
   } catch {
     return null;
   }
+}
+
+function buildGridFromBoardArray(board: Int8Array): BoardGrid {
+  const grid: BoardGrid = Array.from({ length: 8 }, () => Array(8).fill(null));
+  const typeMap: Record<number, PieceSymbol> = {
+    1: 'p',
+    2: 'n',
+    3: 'b',
+    4: 'r',
+    5: 'q',
+    6: 'k',
+  };
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const code = board[(r << 3) | f];
+      if (code !== 0) {
+        grid[r][f] = {
+          color: code > 0 ? 'w' : 'b',
+          type: typeMap[Math.abs(code)],
+        };
+      }
+    }
+  }
+  return grid;
+}
+
+/**
+ * Racing Kings tactical threat & Rank 7/8 red blockade scanner.
+ * Computes all active opponent piece attacks, pins, forks, hanging pieces,
+ * shortest safe King paths (BFS), and blocked Rank 7/8 squares.
+ */
+export function scanRacingKingsThreats(
+  fen: string,
+  userColor: Color,
+  options?: {
+    prevFen?: string | null;
+    lastMove?: { from: Square; to: Square; color: Color; piece?: PieceSymbol } | null;
+    whiteOnEighth?: boolean;
+  }
+): TacticalScanResult {
+  const state = parseRacingKingsFen(fen, options?.whiteOnEighth);
+  const rkStatus = getRacingKingsStatus(fen, state.whiteOnEighth);
+  const opponentColor: Color = userColor === 'w' ? 'b' : 'w';
+  const grid = buildGridFromBoardArray(state.board);
+  const userPieces = listPieces(grid, userColor);
+  const oppPieces = listPieces(grid, opponentColor);
+
+  let materialBalance = 0;
+  for (const p of userPieces) {
+    if (p.type !== 'k') materialBalance += PIECE_VALUES[p.type];
+  }
+  for (const p of oppPieces) {
+    if (p.type !== 'k') materialBalance -= PIECE_VALUES[p.type];
+  }
+
+  // Pins (including pieces shielding King from illegal check exposure)
+  const pins: PinThreat[] = [];
+  const pinKeys = new Set<string>();
+  for (const opp of oppPieces) {
+    if (opp.type !== 'q' && opp.type !== 'r' && opp.type !== 'b') continue;
+    const [of, or] = squareToCoords(opp.square);
+    const dirs = opp.type === 'r' ? ORTHO_DIRS : opp.type === 'b' ? DIAG_DIRS : ALL_DIRS;
+
+    for (const [df, dr] of dirs) {
+      let nf = of + df;
+      let nr = or + dr;
+      let firstUser: BoardPieceAt | null = null;
+      while (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
+        const cell = grid[nr][nf];
+        const sq = coordsToSquare(nf, nr)!;
+        if (cell) {
+          if (cell.color === opponentColor) break;
+          if (!firstUser) {
+            firstUser = { color: cell.color, type: cell.type, square: sq };
+          } else {
+            if (cell.type === 'k') {
+              const key = `abs:${firstUser.square}:${opp.square}`;
+              if (!pinKeys.has(key)) {
+                pinKeys.add(key);
+                pins.push({
+                  kind: 'absolute',
+                  pinnedPiece: firstUser.type,
+                  pinnedSquare: firstUser.square,
+                  pinnerPiece: opp.type,
+                  pinnerSquare: opp.square,
+                  targetPiece: 'k',
+                  targetSquare: sq,
+                  description: `Movement lock: ${PIECE_NAMES[firstUser.type]} on ${firstUser.square} cannot leave the ${opp.square}–${sq} line without exposing King on ${sq}.`,
+                });
+              }
+            } else if (PIECE_VALUES[cell.type] > PIECE_VALUES[firstUser.type]) {
+              const key = `rel:${firstUser.square}:${opp.square}`;
+              if (!pinKeys.has(key)) {
+                pinKeys.add(key);
+                pins.push({
+                  kind: 'relative',
+                  pinnedPiece: firstUser.type,
+                  pinnedSquare: firstUser.square,
+                  pinnerPiece: opp.type,
+                  pinnerSquare: opp.square,
+                  targetPiece: cell.type,
+                  targetSquare: sq,
+                  description: `Relative pin: ${PIECE_NAMES[firstUser.type]} on ${firstUser.square} shields ${PIECE_NAMES[cell.type]} on ${sq} from ${PIECE_NAMES[opp.type]} (${opp.square}).`,
+                });
+              }
+            }
+            break;
+          }
+        }
+        nf += df;
+        nr += dr;
+      }
+    }
+  }
+
+  // Direct attacks & Forks on user pieces
+  const directAttacks: DirectAttackThreat[] = [];
+  const oppAttackMap = new Map<Square, BoardPieceAt[]>();
+  for (const opp of oppPieces) {
+    for (const sq of getPseudoAttackedSquares(grid, opp.square)) {
+      const [tf, tr] = squareToCoords(sq);
+      const occupant = grid[tr][tf];
+      if (occupant && occupant.color === userColor) {
+        const list = oppAttackMap.get(sq) || [];
+        list.push(opp);
+        oppAttackMap.set(sq, list);
+      }
+    }
+  }
+
+  const forks: ForkThreat[] = [];
+  for (const opp of oppPieces) {
+    const attackedUserPieces: Array<{ piece: PieceSymbol; square: Square }> = [];
+    for (const sq of getPseudoAttackedSquares(grid, opp.square)) {
+      const [tf, tr] = squareToCoords(sq);
+      const occ = grid[tr][tf];
+      if (occ && occ.color === userColor) {
+        attackedUserPieces.push({ piece: occ.type, square: sq });
+      }
+    }
+    if (attackedUserPieces.length >= 2) {
+      const targetsDesc = attackedUserPieces
+        .map((t) => `${PIECE_NAMES[t.piece]} (${t.square})`)
+        .join(' & ');
+      forks.push({
+        forkerPiece: opp.type,
+        forkerSquare: opp.square,
+        targets: attackedUserPieces,
+        description: `Double attack: Opponent ${PIECE_NAMES[opp.type]} on ${opp.square} targets ${targetsDesc}.`,
+      });
+    }
+  }
+
+  for (const up of userPieces) {
+    const attackers = oppAttackMap.get(up.square);
+    if (!attackers || attackers.length === 0) continue;
+    const defenders = getAttackersOfSquare(grid, up.square, userColor);
+    const minAttackerVal = Math.min(...attackers.map((a) => PIECE_VALUES[a.type]));
+    const targetVal = PIECE_VALUES[up.type];
+
+    let severity: 'critical' | 'high' | 'medium' = 'medium';
+    if (defenders.length === 0) severity = 'critical';
+    else if (minAttackerVal < targetVal) severity = 'high';
+
+    const attackerNames = attackers
+      .map((a) => `${PIECE_NAMES[a.type]} (${a.square})`)
+      .join(', ');
+    directAttacks.push({
+      targetPiece: up.type,
+      targetSquare: up.square,
+      attackers,
+      defendersCount: defenders.length,
+      severity,
+      description: `${PIECE_NAMES[up.type]} on ${up.square} (${
+        defenders.length === 0 ? 'UNDEFENDED' : `defended ×${defenders.length}`
+      }) attacked by ${attackerNames}.`,
+    });
+  }
+
+  directAttacks.sort((a, b) => {
+    const rank = { critical: 0, high: 1, medium: 2 };
+    if (rank[a.severity] !== rank[b.severity]) return rank[a.severity] - rank[b.severity];
+    return PIECE_VALUES[b.targetPiece] - PIECE_VALUES[a.targetPiece];
+  });
+
+  // Discovered attacks
+  const discoveredThreats: DiscoveredThreat[] = [];
+  const discoveredKeys = new Set<string>();
+  if (options?.lastMove && options.lastMove.color === opponentColor && options.prevFen) {
+    const prevState = parseRacingKingsFen(options.prevFen);
+    const prevGrid = buildGridFromBoardArray(prevState.board);
+    const [mf, mr] = squareToCoords(options.lastMove.from);
+
+    for (const [df, dr] of ALL_DIRS) {
+      let bf = mf - df;
+      let br = mr - dr;
+      let slider: BoardPieceAt | null = null;
+      while (bf >= 0 && bf < 8 && br >= 0 && br < 8) {
+        const cell = grid[br][bf];
+        if (cell) {
+          if (cell.color === opponentColor && isDirAlignedWithPiece(df, dr, cell.type)) {
+            slider = {
+              color: cell.color,
+              type: cell.type,
+              square: coordsToSquare(bf, br)!,
+            };
+          }
+          break;
+        }
+        bf -= df;
+        br -= dr;
+      }
+      if (!slider) continue;
+
+      let ff = mf + df;
+      let fr = mr + dr;
+      while (ff >= 0 && ff < 8 && fr >= 0 && fr < 8) {
+        const cell = grid[fr][ff];
+        if (cell) {
+          if (cell.color === userColor) {
+            const targetSq = coordsToSquare(ff, fr)!;
+            const prevAttacks = getPseudoAttackedSquares(prevGrid, slider.square);
+            if (!prevAttacks.includes(targetSq)) {
+              const movedPiece =
+                options.lastMove.piece ??
+                grid[squareToCoords(options.lastMove.to)[1]][squareToCoords(options.lastMove.to)[0]]?.type ??
+                'n';
+              discoveredKeys.add(`act:${slider.square}:${targetSq}`);
+              discoveredThreats.push({
+                kind: 'active_discovered',
+                sliderPiece: slider.type,
+                sliderSquare: slider.square,
+                blockerOrMovedPiece: movedPiece,
+                pivotSquare: options.lastMove.from,
+                targetPiece: cell.type,
+                targetSquare: targetSq,
+                description: `Discovered attack: Moving ${PIECE_NAMES[movedPiece]} off ${options.lastMove.from} aimed ${PIECE_NAMES[slider.type]} (${slider.square}) at your ${PIECE_NAMES[cell.type]} on ${targetSq}.`,
+              });
+            }
+          }
+          break;
+        }
+        ff += df;
+        fr += dr;
+      }
+    }
+  }
+
+  // Enemy attack masks + Blocked Rank 7 & Rank 8 squares
+  const oppAtkMask = getAttackedSquaresMask(state.board, opponentColor);
+  const userAtkMask = getAttackedSquaresMask(state.board, userColor);
+  const userKingPath = computeShortestSafeKingPath(state.board, userColor, oppAtkMask);
+  const oppKingPath = computeShortestSafeKingPath(state.board, opponentColor, userAtkMask);
+
+  const blockedRank8Squares: Square[] = [];
+  const blockedRank7Squares: Square[] = [];
+  const openRank8Squares: Square[] = [];
+  const oppKingSqIdx = userColor === 'w' ? state.blackKingSq : state.whiteKingSq;
+
+  for (let f = 0; f < 8; f++) {
+    const sq8Idx = 56 + f;
+    const sq8 = idxToSquare(sq8Idx);
+    if (oppAtkMask[sq8Idx] === 1) {
+      blockedRank8Squares.push(sq8);
+    } else if (sq8Idx !== oppKingSqIdx) {
+      openRank8Squares.push(sq8);
+    }
+
+    const sq7Idx = 48 + f;
+    const sq7 = idxToSquare(sq7Idx);
+    if (oppAtkMask[sq7Idx] === 1) {
+      blockedRank7Squares.push(sq7);
+    }
+  }
+
+  const incomingVectors: AttackVector[] = [];
+  const enemyAttackArrows: EnemyAttackArrow[] = [];
+  const vecSeen = new Set<string>();
+  const arrowSeen = new Set<string>();
+
+  for (const atk of directAttacks) {
+    for (const src of atk.attackers) {
+      const key = `${src.square}-${atk.targetSquare}`;
+      if (!vecSeen.has(key)) {
+        vecSeen.add(key);
+        incomingVectors.push({
+          from: src.square,
+          to: atk.targetSquare,
+          label: `${PIECE_NAMES[src.type]} (${src.square}) attacks ${PIECE_NAMES[atk.targetPiece]} (${atk.targetSquare})`,
+          severity: atk.severity,
+        });
+      }
+      if (!arrowSeen.has(key)) {
+        arrowSeen.add(key);
+        enemyAttackArrows.push({
+          from: src.square,
+          to: atk.targetSquare,
+          kind: 'piece_attack',
+          severity: atk.severity,
+          attackerPiece: src.type,
+          targetPiece: atk.targetPiece,
+        });
+      }
+    }
+  }
+
+  // Highlight King-zone pressure + key blocked Rank 8 squares near user's King
+  const userKing = userPieces.find((p) => p.type === 'k');
+  const userKingFile = userKing ? userKing.square.charCodeAt(0) - 97 : -1;
+
+  if (userKing) {
+    const [kf, kr] = squareToCoords(userKing.square);
+    for (const [df, dr] of ALL_DIRS) {
+      const ringSq = coordsToSquare(kf + df, kr + dr);
+      if (!ringSq) continue;
+      const ringAttackers = getAttackersOfSquare(grid, ringSq, opponentColor);
+      for (const ra of ringAttackers) {
+        if (ra.type === 'k') continue;
+        const key = `${ra.square}-${ringSq}`;
+        if (!arrowSeen.has(key)) {
+          arrowSeen.add(key);
+          enemyAttackArrows.push({
+            from: ra.square,
+            to: ringSq,
+            kind: 'king_zone',
+            severity: 'high',
+            attackerPiece: ra.type,
+          });
+        }
+        if (!vecSeen.has(key)) {
+          vecSeen.add(key);
+          incomingVectors.push({
+            from: ra.square,
+            to: ringSq,
+            label: `${PIECE_NAMES[ra.type]} (${ra.square}) blocks King zone square ${ringSq}`,
+            severity: 'high',
+          });
+        }
+      }
+    }
+  }
+
+  // Add vectors/arrows for opponent pieces blocking Rank 8 squares near user's King lane
+  for (const sq8 of blockedRank8Squares) {
+    const sqFile = sq8.charCodeAt(0) - 97;
+    const nearKingLane = userKingFile === -1 || Math.abs(sqFile - userKingFile) <= 2;
+    const attackers = getAttackersOfSquare(grid, sq8, opponentColor);
+    for (const atk of attackers) {
+      if (atk.type === 'k') continue;
+      const key = `${atk.square}-${sq8}`;
+      if (!vecSeen.has(key)) {
+        vecSeen.add(key);
+        incomingVectors.push({
+          from: atk.square,
+          to: sq8,
+          label: `${PIECE_NAMES[atk.type]} (${atk.square}) guards Rank 8 square ${sq8}`,
+          severity: nearKingLane ? 'high' : 'medium',
+        });
+      }
+      if (nearKingLane && !arrowSeen.has(key)) {
+        arrowSeen.add(key);
+        enemyAttackArrows.push({
+          from: atk.square,
+          to: sq8,
+          kind: 'king_zone',
+          severity: 'high',
+          attackerPiece: atk.type,
+        });
+      }
+    }
+  }
+
+  // Build dangerSquares combining attacked/hanging/pinned pieces + blocked Rank 7/8 squares
+  const severityRank: Record<'critical' | 'high' | 'medium', number> = {
+    critical: 0,
+    high: 1,
+    medium: 2,
+  };
+  const dangerMap = new Map<Square, DangerSquareInfo>();
+
+  for (const atk of directAttacks) {
+    const isHanging = atk.targetPiece !== 'k' && atk.defendersCount === 0;
+    dangerMap.set(atk.targetSquare, {
+      square: atk.targetSquare,
+      severity: atk.severity,
+      isAttacked: true,
+      isHanging,
+      isPinned: false,
+      attackerCount: atk.attackers.length,
+    });
+  }
+
+  for (const pin of pins) {
+    const pinSev: 'critical' | 'high' = pin.kind === 'absolute' ? 'critical' : 'high';
+    const existing = dangerMap.get(pin.pinnedSquare);
+    if (existing) {
+      existing.isPinned = true;
+      existing.pinKind = pin.kind;
+      if (severityRank[pinSev] < severityRank[existing.severity]) {
+        existing.severity = pinSev;
+      }
+    } else {
+      dangerMap.set(pin.pinnedSquare, {
+        square: pin.pinnedSquare,
+        severity: pinSev,
+        isAttacked: false,
+        isHanging: false,
+        isPinned: true,
+        pinKind: pin.kind,
+        attackerCount: 0,
+      });
+    }
+  }
+
+  for (const sq of [...blockedRank8Squares, ...blockedRank7Squares]) {
+    const existing = dangerMap.get(sq);
+    const isRank8 = sq[1] === '8';
+    if (existing) {
+      existing.isBlockedFinishSquare = true;
+    } else {
+      const atkCount = getAttackersOfSquare(grid, sq, opponentColor).length;
+      dangerMap.set(sq, {
+        square: sq,
+        severity: isRank8 ? 'high' : 'medium',
+        isAttacked: false,
+        isHanging: false,
+        isPinned: false,
+        isBlockedFinishSquare: true,
+        attackerCount: atkCount,
+      });
+    }
+  }
+
+  return {
+    inCheck: false, // Strictly illegal in Racing Kings
+    isCheckmate: false, // No checkmate in Racing Kings
+    isStalemate: rkStatus.status === 'stalemate',
+    isDraw: rkStatus.isDraw,
+    pins,
+    directAttacks,
+    forks,
+    discoveredThreats,
+    incomingVectors,
+    enemyAttackArrows,
+    dangerSquares: Array.from(dangerMap.values()),
+    materialBalance,
+    raceTelemetry: {
+      userSafeSteps: userKingPath.safeSteps,
+      opponentSafeSteps: oppKingPath.safeSteps,
+      userClearSteps: userKingPath.clearLaneSteps,
+      opponentClearSteps: oppKingPath.clearLaneSteps,
+      blockedRank8Squares,
+      blockedRank7Squares,
+      openRank8Squares,
+      whiteOnEighth: rkStatus.whiteOnEighth,
+      blackCanEqualize: rkStatus.blackCanEqualize,
+    },
+  };
 }

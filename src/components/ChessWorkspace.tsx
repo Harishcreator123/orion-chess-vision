@@ -18,15 +18,29 @@ import {
   isTopTierGrade,
   type MoveGradeInfo,
 } from '../engine/moveGrading';
+import { RacingKingsWorkerClient } from '../engine/racingKingsEngine';
+import {
+  applyRacingKingsMove,
+  getRacingKingsStatus,
+  idxToSquare,
+  parseRacingKingsFen,
+  RACING_KINGS_INITIAL_FEN,
+  STANDARD_INITIAL_FEN,
+  type GameVariant,
+  type RacingKingsMove,
+} from '../engine/racingKingsRules';
 import {
   StockfishWorkerClient,
   type EngineAnalysisResult,
   type EnginePlaystyleMode,
 } from '../engine/stockfishService';
-import { scanTacticalThreats } from '../engine/tacticalAnalyzer';
+import {
+  scanRacingKingsThreats,
+  scanTacticalThreats,
+} from '../engine/tacticalAnalyzer';
 import type { MoveEffectEvent } from './BoardEffectsLayer';
 import { ChessBoard, type PersistentArrow } from './ChessBoard';
-import { TacticalSidebar } from './TacticalSidebar';
+import { TacticalSidebar, type MatchOutcome } from './TacticalSidebar';
 import type { SmokeReactiveTone } from './SmokeBackdrop';
 
 interface ChessWorkspaceProps {
@@ -38,14 +52,25 @@ interface ChessWorkspaceProps {
 
 interface HistorySnapshot {
   fen: string;
-  move: Move | null;
+  move: Move | RacingKingsMove | null;
   grade: MoveGradeInfo | null;
+  whiteOnEighth: boolean;
 }
 
-const INITIAL_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
 
-function findKingSquare(fen: string, color: Color): Square | null {
+function findKingSquare(
+  fen: string,
+  color: Color,
+  gameMode: GameVariant,
+  whiteOnEighth = false
+): Square | null {
+  if (gameMode === 'racing_kings') {
+    const state = parseRacingKingsFen(fen, whiteOnEighth);
+    const idx = color === 'w' ? state.whiteKingSq : state.blackKingSq;
+    return idx >= 0 ? idxToSquare(idx) : null;
+  }
+
   const chess = new Chess(fen);
   const board = chess.board();
   for (let r = 0; r < 8; r++) {
@@ -59,19 +84,54 @@ function findKingSquare(fen: string, color: Color): Square | null {
   return null;
 }
 
+function resolveSnapshotOutcome(
+  snap: HistorySnapshot,
+  gameMode: GameVariant,
+  userColor: Color
+): MatchOutcome | null {
+  if (gameMode === 'racing_kings') {
+    const status = getRacingKingsStatus(snap.fen, snap.whiteOnEighth);
+    if (!status.isGameOver) return null;
+    return {
+      kind: status.status,
+      winner: status.winner,
+      isDraw: status.isDraw,
+    };
+  }
+
+  const chess = new Chess(snap.fen);
+  if (chess.isCheckmate()) {
+    const winner: Color = chess.turn() === 'w' ? 'b' : 'w';
+    if (winner === userColor) {
+      return { kind: 'checkmate', winner, isDraw: false };
+    }
+    return { kind: 'checkmate', winner, isDraw: false };
+  }
+  if (chess.isStalemate()) {
+    return { kind: 'stalemate', winner: null, isDraw: true };
+  }
+  if (chess.isDraw()) {
+    return { kind: 'draw', winner: null, isDraw: true };
+  }
+  return null;
+}
+
 export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   session,
   onBackToBossDashboard,
   onReactiveSmokeTone,
   onSignOut,
 }) => {
+  // Default active mode on load: Lichess Racing Kings
+  const [gameMode, setGameMode] = useState<GameVariant>('racing_kings');
   const [userColor, setUserColor] = useState<Color>('w');
   const [fenHistory, setFenHistory] = useState<HistorySnapshot[]>([
-    { fen: INITIAL_FEN, move: null, grade: null },
+    { fen: RACING_KINGS_INITIAL_FEN, move: null, grade: null, whiteOnEighth: false },
   ]);
   const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
-  const [engineReady, setEngineReady] = useState(false);
+  const [rkEngineReady, setRkEngineReady] = useState(false);
+  const [sfEngineReady, setSfEngineReady] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [engineResult, setEngineResult] = useState<EngineAnalysisResult | null>(null);
   const [playstyleMode, setPlaystyleMode] = useState<EnginePlaystyleMode>('humanized');
@@ -82,18 +142,20 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   >(null);
 
   const [moveEffect, setMoveEffect] = useState<MoveEffectEvent | null>(null);
-  const [victoryReason, setVictoryReason] = useState<'checkmate' | 'resignation' | null>(
-    null
-  );
+  const [matchOutcome, setMatchOutcome] = useState<MatchOutcome | null>(null);
 
-  const engineRef = useRef<StockfishWorkerClient | null>(null);
+  const rkEngineRef = useRef<RacingKingsWorkerClient | null>(null);
+  const sfEngineRef = useRef<StockfishWorkerClient | null>(null);
   const effectCounterRef = useRef(0);
   const preMoveAnalysisRef = useRef<EngineAnalysisResult | null>(null);
   const smokeDecayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fenHistoryRef = useRef(fenHistory);
+  fenHistoryRef.current = fenHistory;
 
   const currentSnap = fenHistory[fenHistory.length - 1];
   const fen = currentSnap.fen;
   const prevFen = fenHistory.length >= 2 ? fenHistory[fenHistory.length - 2].fen : null;
+
   const lastMove = useMemo(
     () =>
       currentSnap.move
@@ -112,7 +174,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       fenHistory
         .slice(1)
         .map((s) => s.move)
-        .filter((m): m is Move => m !== null),
+        .filter((m): m is Move | RacingKingsMove => m !== null),
     [fenHistory]
   );
 
@@ -120,7 +182,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     () =>
       [...fenHistory.slice(1), ...redoStack]
         .map((s) => s.move)
-        .filter((m): m is Move => m !== null),
+        .filter((m): m is Move | RacingKingsMove => m !== null),
     [fenHistory, redoStack]
   );
 
@@ -160,19 +222,50 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     };
   }, [onReactiveSmokeTone]);
 
-  // Initialize dedicated Stockfish WASM Web Worker
+  // Initialize Racing Kings Web Worker immediately on load; dispose all workers on unmount
   useEffect(() => {
-    const client = new StockfishWorkerClient();
-    engineRef.current = client;
+    const rkClient = new RacingKingsWorkerClient();
+    rkEngineRef.current = rkClient;
     let disposed = false;
 
-    client
+    rkClient
       .init()
       .then(() => {
-        if (!disposed) setEngineReady(true);
+        if (!disposed) setRkEngineReady(true);
       })
       .catch((err) => {
         if (!disposed) {
+          setEngineError(
+            err instanceof Error ? err.message : 'Racing Kings worker initialization failed.'
+          );
+        }
+      });
+
+    return () => {
+      disposed = true;
+      rkClient.dispose();
+      rkEngineRef.current = null;
+      if (sfEngineRef.current) {
+        sfEngineRef.current.dispose();
+        sfEngineRef.current = null;
+      }
+    };
+  }, []);
+
+  // Lazily initialize Stockfish 19 WASM Web Worker when switching to Standard Chess
+  useEffect(() => {
+    if (gameMode !== 'standard' || sfEngineRef.current) return;
+    const sfClient = new StockfishWorkerClient();
+    sfEngineRef.current = sfClient;
+    let cancelled = false;
+
+    sfClient
+      .init()
+      .then(() => {
+        if (!cancelled) setSfEngineReady(true);
+      })
+      .catch((err) => {
+        if (!cancelled) {
           setEngineError(
             err instanceof Error ? err.message : 'Stockfish worker initialization failed.'
           );
@@ -180,27 +273,76 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       });
 
     return () => {
-      disposed = true;
-      client.dispose();
-      engineRef.current = null;
+      cancelled = true;
     };
-  }, []);
+  }, [gameMode]);
 
-  // Automatically trigger silent <5s Stockfish MultiPV 4 analysis on every position change
+  const currentTurn: Color = useMemo(() => {
+    if (gameMode === 'racing_kings') {
+      return parseRacingKingsFen(fen, currentSnap.whiteOnEighth).turn;
+    }
+    return new Chess(fen).turn();
+  }, [currentSnap.whiteOnEighth, fen, gameMode]);
+
+  // Trigger silent analysis on every position / mode / side change
   useEffect(() => {
-    const client = engineRef.current;
-    if (!client) return;
     let active = true;
+    setEngineError(null);
+
+    if (gameMode === 'racing_kings') {
+      const rkClient = rkEngineRef.current;
+      if (!rkClient) return;
+
+      // Never show any arrow on Opponent's turn or while searching user's move
+      setPersistentArrow(null);
+
+      const historySnapshot = fenHistoryRef.current;
+      const historyFens = historySnapshot.map((s) => s.fen);
+      const plyCount = historySnapshot.length - 1;
+
+      void rkClient
+        .analyzePosition(
+          fen,
+          userColor,
+          (snapshot) => {
+            if (!active || snapshot.fen !== fen) return;
+            setEngineResult(snapshot);
+            if (!snapshot.isSearching && snapshot.turn === userColor && snapshot.bestMove) {
+              preMoveAnalysisRef.current = snapshot;
+            }
+          },
+          {
+            playstyleMode,
+            whiteOnEighth: currentSnap.whiteOnEighth,
+            plyCount,
+            historyFens,
+          }
+        )
+        .catch((err) => {
+          if (active) {
+            setEngineError(
+              err instanceof Error ? err.message : 'Racing Kings analysis error.'
+            );
+          }
+        });
+
+      return () => {
+        active = false;
+      };
+    }
+
+    // Standard Chess via Stockfish 19 WASM
+    const sfClient = sfEngineRef.current;
+    if (!sfClient) return;
 
     const turnNow = new Chess(fen).turn();
     if (turnNow === userColor) {
-      // Zero Flicker While Thinking: clear prior arrow immediately when analyzing user turn
       setPersistentArrow(null);
     }
 
-    void client
+    void sfClient
       .analyzePosition(fen, userColor, (snapshot) => {
-        if (!active) return;
+        if (!active || snapshot.fen !== fen) return;
         setEngineResult(snapshot);
         if (!snapshot.isSearching && snapshot.turn === userColor && snapshot.bestMove) {
           preMoveAnalysisRef.current = snapshot;
@@ -209,7 +351,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       .catch((err) => {
         if (active) {
           setEngineError(
-            err instanceof Error ? err.message : 'Engine analysis error.'
+            err instanceof Error ? err.message : 'Stockfish analysis error.'
           );
         }
       });
@@ -217,22 +359,40 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     return () => {
       active = false;
     };
-  }, [fen, userColor]);
+  }, [currentSnap.whiteOnEighth, fen, gameMode, playstyleMode, userColor]);
 
-  // Resolve active move recommendation (Expert Humanized vs Pure 3500+ Engine) only once search finishes
+  // Resolve active move recommendation only once search finishes & strictly on User's turn
   const activeBestMove = useMemo(() => {
-    if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) {
+    if (
+      !engineResult ||
+      engineResult.isSearching ||
+      engineResult.fen !== fen ||
+      engineResult.turn !== userColor
+    ) {
       return null;
     }
-    if (engineResult.turn !== userColor) return null;
+    const expectedEngine = gameMode === 'racing_kings' ? 'racing_kings' : undefined;
+    if (gameMode === 'racing_kings' && engineResult.engineName !== expectedEngine) {
+      return null;
+    }
+    if (gameMode === 'standard' && engineResult.engineName === 'racing_kings') {
+      return null;
+    }
     return playstyleMode === 'pure'
       ? (engineResult.pureBestMove ?? engineResult.bestMove)
       : engineResult.bestMove;
-  }, [engineResult, fen, playstyleMode, userColor]);
+  }, [engineResult, fen, gameMode, playstyleMode, userColor]);
 
-  // Lock in 1 single directional arrow & target reticle once silent Stockfish search finishes
+  // Lock in 1 single directional arrow & target reticle once search finishes on User's turn
   useEffect(() => {
-    if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) return;
+    if (
+      !engineResult ||
+      engineResult.isSearching ||
+      engineResult.fen !== fen ||
+      matchOutcome
+    ) {
+      return;
+    }
     if (engineResult.turn === userColor && activeBestMove) {
       setPersistentArrow({
         from: activeBestMove.from,
@@ -241,10 +401,12 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         phase: 'active',
         forFen: fen,
       });
+    } else if (gameMode === 'racing_kings') {
+      setPersistentArrow(null);
     }
-  }, [activeBestMove, engineResult, fen, userColor]);
+  }, [activeBestMove, engineResult, fen, gameMode, matchOutcome, userColor]);
 
-  // Refine pending move grade once post-move Stockfish evaluation finishes
+  // Refine pending move grade once post-move evaluation finishes
   useEffect(() => {
     if (!engineResult || engineResult.isSearching || engineResult.fen !== fen) return;
     setFenHistory((prev) => {
@@ -255,7 +417,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       const updated = finalizeMoveGradeFromPostEval(
         last.grade,
         engineResult.evalCpForUser,
-        engineResult.mateInForUser
+        engineResult.mateInForUser,
+        gameMode === 'racing_kings'
       );
       if (updated === last.grade) return prev;
 
@@ -269,19 +432,116 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           to: updated.to,
           grade: updated.grade,
         });
-        if (!victoryReason) {
+        if (!matchOutcome) {
           triggerSmokeTone('great');
         }
       }
 
       return [...prev.slice(0, -1), { ...last, grade: updated }];
     });
-  }, [engineResult, fen, triggerSmokeTone, userColor, victoryReason]);
+  }, [engineResult, fen, gameMode, matchOutcome, triggerSmokeTone, userColor]);
 
   // Execute move and clear redoStack on new branch
   const applyMove = useCallback(
     (from: Square, to: Square, promotion?: PieceSymbol): boolean => {
-      if (victoryReason) return false;
+      if (matchOutcome) return false;
+
+      if (gameMode === 'racing_kings') {
+        try {
+          const res = applyRacingKingsMove(
+            fen,
+            { from, to, promotion },
+            currentSnap.whiteOnEighth
+          );
+          const isUserMove = res.move.color === userColor;
+          let gradeInfo: MoveGradeInfo | null = null;
+
+          if (isUserMove) {
+            // Clear recommendation arrow as soon as user plays it
+            setPersistentArrow(null);
+
+            const uci = res.move.uci;
+            const movedPiece = res.move.promotion ?? res.move.piece;
+            const preAnalysis =
+              preMoveAnalysisRef.current?.fen === fen &&
+              preMoveAnalysisRef.current?.engineName === 'racing_kings'
+                ? preMoveAnalysisRef.current
+                : null;
+
+            gradeInfo = evaluateUserMoveFromPreAnalysis({
+              moveNumber: Math.floor(moveHistory.length / 2) + 1,
+              piece: movedPiece,
+              uci,
+              san: res.move.san,
+              from: res.move.from,
+              to: res.move.to,
+              preAnalysis,
+              isRaceWin: res.winner === userColor,
+              engineLabel: 'Racing Kings Engine',
+            });
+
+            effectCounterRef.current++;
+            setMoveEffect({
+              id: effectCounterRef.current,
+              piece: movedPiece,
+              color: res.move.color,
+              from: res.move.from,
+              to: res.move.to,
+              grade: gradeInfo.grade,
+            });
+
+            if (res.isGameOver) {
+              setMatchOutcome({
+                kind: res.status,
+                winner: res.winner,
+                isDraw: res.isDraw,
+              });
+              if (res.winner === userColor) {
+                triggerSmokeTone('victory', true);
+              } else if (res.isDraw) {
+                triggerSmokeTone('great');
+              } else {
+                triggerSmokeTone('idle', true);
+              }
+            } else {
+              triggerSmokeTone(isTopTierGrade(gradeInfo.grade) ? 'great' : 'move');
+            }
+          } else {
+            // Opponent moved
+            setPersistentArrow(null);
+            if (res.isGameOver) {
+              setMatchOutcome({
+                kind: res.status,
+                winner: res.winner,
+                isDraw: res.isDraw,
+              });
+              if (res.winner === userColor) {
+                triggerSmokeTone('victory', true);
+              } else if (res.isDraw) {
+                triggerSmokeTone('great');
+              } else {
+                triggerSmokeTone('idle', true);
+              }
+            }
+          }
+
+          setFenHistory((prev) => [
+            ...prev,
+            {
+              fen: res.fen,
+              move: res.move,
+              grade: gradeInfo,
+              whiteOnEighth: res.whiteOnEighth,
+            },
+          ]);
+          setRedoStack([]);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      // Standard Chess Mode
       try {
         const chess = new Chess(fen);
         const move = chess.move({ from, to, promotion });
@@ -330,38 +590,78 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
           });
 
           if (userDeliveredMate) {
-            setVictoryReason('checkmate');
+            setMatchOutcome({ kind: 'checkmate', winner: userColor, isDraw: false });
             triggerSmokeTone('victory', true);
+          } else if (chess.isCheckmate()) {
+            setMatchOutcome({
+              kind: 'checkmate',
+              winner: userColor === 'w' ? 'b' : 'w',
+              isDraw: false,
+            });
+            triggerSmokeTone('idle', true);
+          } else if (chess.isStalemate() || chess.isDraw()) {
+            setMatchOutcome({
+              kind: chess.isStalemate() ? 'stalemate' : 'draw',
+              winner: null,
+              isDraw: true,
+            });
+            triggerSmokeTone('idle', true);
           } else {
             triggerSmokeTone(isTopTierGrade(gradeInfo.grade) ? 'great' : 'move');
           }
         } else {
           // Opponent just moved -> clear prior arrow immediately before user-turn silent analysis
           setPersistentArrow(null);
+          if (chess.isCheckmate()) {
+            setMatchOutcome({
+              kind: 'checkmate',
+              winner: userColor === 'w' ? 'b' : 'w',
+              isDraw: false,
+            });
+          } else if (chess.isStalemate() || chess.isDraw()) {
+            setMatchOutcome({
+              kind: chess.isStalemate() ? 'stalemate' : 'draw',
+              winner: null,
+              isDraw: true,
+            });
+          }
         }
 
-        setFenHistory((prev) => [...prev, { fen: nextFen, move, grade: gradeInfo }]);
+        setFenHistory((prev) => [
+          ...prev,
+          { fen: nextFen, move, grade: gradeInfo, whiteOnEighth: false },
+        ]);
         setRedoStack([]);
         return true;
       } catch {
         return false;
       }
     },
-    [fen, moveHistory.length, triggerSmokeTone, userColor, victoryReason]
+    [
+      currentSnap.whiteOnEighth,
+      fen,
+      gameMode,
+      matchOutcome,
+      moveHistory.length,
+      triggerSmokeTone,
+      userColor,
+    ]
   );
 
   const handleUndo = useCallback(() => {
     if (fenHistory.length <= 1) return;
     const popped = fenHistory[fenHistory.length - 1];
     const nextHistory = fenHistory.slice(0, -1);
+    const restoredSnap = nextHistory[nextHistory.length - 1];
+
     setFenHistory(nextHistory);
     setRedoStack((prev) => [popped, ...prev]);
     setPersistentArrow(null);
     setMoveEffect(null);
-    setVictoryReason(null);
+    setMatchOutcome(resolveSnapshotOutcome(restoredSnap, gameMode, userColor));
     preMoveAnalysisRef.current = null;
     triggerSmokeTone('idle', true);
-  }, [fenHistory, triggerSmokeTone]);
+  }, [fenHistory, gameMode, triggerSmokeTone, userColor]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
@@ -372,15 +672,16 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     setMoveEffect(null);
     preMoveAnalysisRef.current = null;
 
-    const nextChess = new Chess(nextSnap.fen);
-    if (nextChess.isCheckmate() && nextSnap.move?.color === userColor) {
-      setVictoryReason('checkmate');
+    const outcome = resolveSnapshotOutcome(nextSnap, gameMode, userColor);
+    setMatchOutcome(outcome);
+    if (outcome?.winner === userColor) {
       triggerSmokeTone('victory', true);
+    } else if (outcome?.isDraw) {
+      triggerSmokeTone('great');
     } else {
-      setVictoryReason(null);
       triggerSmokeTone('idle', true);
     }
-  }, [redoStack, triggerSmokeTone, userColor]);
+  }, [gameMode, redoStack, triggerSmokeTone, userColor]);
 
   const handleJumpToPly = useCallback(
     (targetPly: number) => {
@@ -396,16 +697,17 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       setMoveEffect(null);
       preMoveAnalysisRef.current = null;
 
-      const targetChess = new Chess(targetSnap.fen);
-      if (targetChess.isCheckmate() && targetSnap.move?.color === userColor) {
-        setVictoryReason('checkmate');
+      const outcome = resolveSnapshotOutcome(targetSnap, gameMode, userColor);
+      setMatchOutcome(outcome);
+      if (outcome?.winner === userColor) {
         triggerSmokeTone('victory', true);
+      } else if (outcome?.isDraw) {
+        triggerSmokeTone('great');
       } else {
-        setVictoryReason(null);
         triggerSmokeTone('idle', true);
       }
     },
-    [fenHistory, redoStack, triggerSmokeTone, userColor]
+    [fenHistory, gameMode, redoStack, triggerSmokeTone, userColor]
   );
 
   // Ctrl+Z / Ctrl+Y keyboard shortcuts for Undo / Redo
@@ -442,36 +744,57 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [canRedo, canUndo, handleRedo, handleUndo]);
 
-  function startNewMatch(nextColor: Color): void {
+  function startNewMatch(nextColor: Color, nextMode: GameVariant = gameMode): void {
+    const startFen =
+      nextMode === 'racing_kings' ? RACING_KINGS_INITIAL_FEN : STANDARD_INITIAL_FEN;
+    setGameMode(nextMode);
     setUserColor(nextColor);
-    setFenHistory([{ fen: INITIAL_FEN, move: null, grade: null }]);
+    setFenHistory([{ fen: startFen, move: null, grade: null, whiteOnEighth: false }]);
     setRedoStack([]);
     setPersistentArrow(null);
     setMoveEffect(null);
-    setVictoryReason(null);
+    setMatchOutcome(null);
+    setEngineResult(null);
+    setEngineError(null);
     preMoveAnalysisRef.current = null;
     triggerSmokeTone('idle', true);
   }
 
+  function switchGameMode(nextMode: GameVariant): void {
+    if (nextMode === gameMode) return;
+    startNewMatch(userColor, nextMode);
+  }
+
   function handleClaimResignationWin(): void {
-    setVictoryReason('resignation');
+    setMatchOutcome({ kind: 'resignation', winner: userColor, isDraw: false });
     triggerSmokeTone('victory', true);
   }
 
-  const chess = useMemo(() => new Chess(fen), [fen]);
-  const currentTurn = chess.turn();
   const matchInProgress = fenHistory.length > 1;
+  const activeEngineReady = gameMode === 'racing_kings' ? rkEngineReady : sfEngineReady;
 
-  // Deterministic chess.js Tactical Pin, Fork, Discovered Threat & All-Enemy-Attack Scanner
-  const tacticalScan = useMemo(
-    () =>
-      scanTacticalThreats(fen, userColor, {
+  const tacticalScan = useMemo(() => {
+    if (gameMode === 'racing_kings') {
+      return scanRacingKingsThreats(fen, userColor, {
         prevFen,
         lastMove,
-        engineThreatMove: engineResult?.opponentThreatMove ?? null,
-      }),
-    [engineResult?.opponentThreatMove, fen, lastMove, prevFen, userColor]
-  );
+        whiteOnEighth: currentSnap.whiteOnEighth,
+      });
+    }
+    return scanTacticalThreats(fen, userColor, {
+      prevFen,
+      lastMove,
+      engineThreatMove: engineResult?.opponentThreatMove ?? null,
+    });
+  }, [
+    currentSnap.whiteOnEighth,
+    engineResult?.opponentThreatMove,
+    fen,
+    gameMode,
+    lastMove,
+    prevFen,
+    userColor,
+  ]);
 
   const latestMoveGrade =
     userMoveGrades.length > 0 ? userMoveGrades[userMoveGrades.length - 1] : null;
@@ -482,17 +805,71 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
   );
 
   const victoryHighlight = useMemo(() => {
-    if (!victoryReason) return null;
+    if (!matchOutcome) return null;
+    if (matchOutcome.kind === 'equalizer_draw' && gameMode === 'racing_kings') {
+      const wKing = findKingSquare(fen, 'w', 'racing_kings', true);
+      const bKing = findKingSquare(fen, 'b', 'racing_kings', true);
+      return {
+        userKingSquare: findKingSquare(fen, userColor, 'racing_kings', true),
+        matingPieceSquare: null,
+        equalizerKingSquares: [wKing, bKing].filter((s): s is Square => s !== null),
+      };
+    }
+    if (matchOutcome.winner !== userColor) return null;
     return {
-      userKingSquare: findKingSquare(fen, userColor),
+      userKingSquare: findKingSquare(fen, userColor, gameMode, currentSnap.whiteOnEighth),
       matingPieceSquare:
-        victoryReason === 'checkmate' && lastMove?.color === userColor
+        matchOutcome.kind === 'checkmate' && lastMove?.color === userColor
           ? lastMove.to
           : null,
     };
-  }, [fen, lastMove, userColor, victoryReason]);
+  }, [currentSnap.whiteOnEighth, fen, gameMode, lastMove, matchOutcome, userColor]);
 
   const totalFullMoves = Math.ceil(moveHistory.length / 2);
+  const userWon = matchOutcome?.winner === userColor;
+  const oppWon = Boolean(matchOutcome && matchOutcome.winner !== null && !userWon);
+
+  const outcomeTitle = useMemo(() => {
+    if (!matchOutcome) return '';
+    if (matchOutcome.kind === 'resignation') return 'VICTORY — OPPONENT RESIGNED';
+    if (matchOutcome.kind === 'checkmate') {
+      return userWon ? 'CHECKMATE — VICTORY' : 'CHECKMATE — OPPONENT WON';
+    }
+    if (matchOutcome.kind === 'equalizer_draw') {
+      return 'EQUALIZER DRAW — BOTH KINGS ON RANK 8';
+    }
+    if (matchOutcome.kind === 'white_win') {
+      return userColor === 'w'
+        ? '8TH RANK FINISH — VICTORY'
+        : '8TH RANK FINISH — WHITE WON';
+    }
+    if (matchOutcome.kind === 'black_win') {
+      return userColor === 'b'
+        ? '8TH RANK FINISH — VICTORY'
+        : '8TH RANK FINISH — BLACK WON';
+    }
+    if (matchOutcome.kind === 'stalemate') return 'DRAW — STALEMATE';
+    return 'DRAW — 50-MOVE RULE';
+  }, [matchOutcome, userColor, userWon]);
+
+  const outcomeSubtitle = useMemo(() => {
+    if (!matchOutcome) return '';
+    if (gameMode === 'racing_kings') {
+      if (matchOutcome.kind === 'equalizer_draw') {
+        return 'White reached Rank 8 first, and Black equalized on the very next turn.';
+      }
+      if (userWon) {
+        return 'Clinical 8th-Rank sprint with O.R.I.O.N. Racing Kings blitz precision.';
+      }
+      if (oppWon) {
+        return 'Opponent reached Rank 8 uncontested. Review or Undo to adjust defense.';
+      }
+      return 'No legal moves remaining without check exposure.';
+    }
+    return userWon
+      ? 'Clinical finish with Stockfish 19 tactical precision.'
+      : 'Game concluded. Use Undo or New Match to analyze another line.';
+  }, [gameMode, matchOutcome, oppWon, userWon]);
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -522,6 +899,38 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 </span>
               </div>
             )}
+
+            {/* Variant Mode Header Toggle: Racing Kings (Default) vs Standard Chess */}
+            <div
+              role="group"
+              aria-label="Game Variant Mode"
+              className="flex items-center rounded-xl border border-amber-400/25 bg-slate-900/80 p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => switchGameMode('racing_kings')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-semibold transition ${
+                  gameMode === 'racing_kings'
+                    ? 'bg-gradient-to-r from-amber-400 to-emerald-400 text-slate-950 shadow'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Flag className="h-3.5 w-3.5" />
+                Racing Kings
+              </button>
+              <button
+                type="button"
+                onClick={() => switchGameMode('standard')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-semibold transition ${
+                  gameMode === 'standard'
+                    ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Crown className="h-3.5 w-3.5" />
+                Standard Chess
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -534,7 +943,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 title={
                   matchInProgress
                     ? 'Start a New Match or Undo to start to switch sides'
-                    : 'Play as White (Bottom)'
+                    : 'Play as White'
                 }
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
                   userColor === 'w'
@@ -551,7 +960,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 title={
                   matchInProgress
                     ? 'Start a New Match or Undo to start to switch sides'
-                    : 'Play as Black (Bottom)'
+                    : 'Play as Black'
                 }
                 className={`rounded-lg px-2.5 py-1 font-medium transition ${
                   userColor === 'b'
@@ -587,7 +996,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
               </button>
             </div>
 
-            {matchInProgress && !victoryReason && !chess.isGameOver() && (
+            {matchInProgress && !matchOutcome && (
               <button
                 type="button"
                 onClick={handleClaimResignationWin}
@@ -635,8 +1044,12 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
       <main className="mx-auto flex w-full max-w-[1680px] flex-1 flex-col gap-4 p-4 lg:flex-row">
         {/* 7/10 (70%) Primary Chessboard Stage */}
         <section className="glass-panel relative flex w-full flex-col justify-between overflow-hidden rounded-2xl p-4 lg:w-[70%]">
-          {/* Opponent Top Strip (Always Upside) */}
-          <div className="relative z-10 mx-auto mb-2.5 flex w-full max-w-[min(74vh,680px)] items-center justify-between px-1">
+          {/* Top Board Strip */}
+          <div
+            className={`relative z-10 mx-auto flex w-full max-w-[min(74vh,680px)] items-center justify-between px-1 ${
+              gameMode === 'racing_kings' ? 'mb-5' : 'mb-2.5'
+            }`}
+          >
             <div className="flex items-center gap-2">
               <span
                 className={`h-3 w-3 rounded-sm border border-white/25 ${
@@ -644,17 +1057,19 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 }`}
               />
               <span className="text-xs font-semibold text-slate-200">
-                Opponent ({userColor === 'w' ? 'Black' : 'White'} • Top)
+                {gameMode === 'racing_kings'
+                  ? `Opponent: ${userColor === 'w' ? 'Black' : 'White'} • Both Race Ranks 1→8`
+                  : `Opponent (${userColor === 'w' ? 'Black' : 'White'} • Top)`}
               </span>
             </div>
             <div className="flex items-center gap-3 text-[11px] text-slate-400">
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2 w-4 rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400" />
-                Best Move
+                Best Move (You)
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2 w-4 rounded-full bg-gradient-to-r from-[#EF4444] to-[#DC2626]" />
-                Enemy Attack
+                {gameMode === 'racing_kings' ? 'Attack / Rank 7–8 Block' : 'Enemy Attack'}
               </span>
             </div>
           </div>
@@ -664,6 +1079,8 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
             <ChessBoard
               fen={fen}
               userColor={userColor}
+              variant={gameMode}
+              whiteOnEighth={currentSnap.whiteOnEighth}
               lastMove={lastMove}
               persistentArrow={persistentArrow}
               enemyAttackArrows={tacticalScan.enemyAttackArrows}
@@ -671,25 +1088,45 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
               moveEffect={moveEffect}
               moveGradeBadge={latestMoveGrade}
               victoryHighlight={victoryHighlight}
-              disabled={Boolean(victoryReason)}
+              disabled={Boolean(matchOutcome)}
               onMove={applyMove}
             />
 
-            {/* Full-Board Glassmorphic Victory Celebration Banner */}
-            {victoryReason && (
+            {/* Full-Board Glassmorphic Victory / Race Result Banner */}
+            {matchOutcome && (
               <div className="pointer-events-auto absolute inset-x-4 bottom-4 z-40 mx-auto max-w-lg">
-                <div className="glass-panel rounded-3xl border border-amber-300/50 bg-slate-950/82 p-5 text-center shadow-[0_0_50px_rgba(251,191,36,0.3)] backdrop-blur-xl">
-                  <div className="mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-300/60 bg-gradient-to-br from-amber-400/30 via-emerald-500/25 to-cyan-400/25 text-amber-200 shadow-lg">
-                    <Trophy className="h-6 w-6" />
+                <div
+                  className={`glass-panel rounded-3xl bg-slate-950/85 p-5 text-center backdrop-blur-xl ${
+                    userWon
+                      ? 'border border-amber-300/50 shadow-[0_0_50px_rgba(251,191,36,0.3)]'
+                      : matchOutcome.isDraw
+                        ? 'border border-cyan-300/45 shadow-[0_0_45px_rgba(34,211,238,0.22)]'
+                        : 'border border-rose-400/45 shadow-[0_0_45px_rgba(244,63,94,0.22)]'
+                  }`}
+                >
+                  <div
+                    className={`mx-auto mb-2.5 flex h-12 w-12 items-center justify-center rounded-2xl border shadow-lg ${
+                      userWon
+                        ? 'border-amber-300/60 bg-gradient-to-br from-amber-400/30 via-emerald-500/25 to-cyan-400/25 text-amber-200'
+                        : matchOutcome.isDraw
+                          ? 'border-cyan-300/50 bg-cyan-500/20 text-cyan-200'
+                          : 'border-rose-300/50 bg-rose-500/20 text-rose-200'
+                    }`}
+                  >
+                    {userWon ? <Trophy className="h-6 w-6" /> : <Flag className="h-6 w-6" />}
                   </div>
-                  <h2 className="bg-gradient-to-r from-amber-200 via-emerald-200 to-cyan-200 bg-clip-text text-xl font-extrabold tracking-wide text-transparent">
-                    {victoryReason === 'checkmate'
-                      ? 'CHECKMATE — VICTORY'
-                      : 'VICTORY — OPPONENT RESIGNED'}
+                  <h2
+                    className={`bg-clip-text text-xl font-extrabold tracking-wide text-transparent ${
+                      userWon
+                        ? 'bg-gradient-to-r from-amber-200 via-emerald-200 to-cyan-200'
+                        : matchOutcome.isDraw
+                          ? 'bg-gradient-to-r from-cyan-200 via-slate-100 to-amber-200'
+                          : 'bg-gradient-to-r from-rose-200 via-amber-200 to-slate-200'
+                    }`}
+                  >
+                    {outcomeTitle}
                   </h2>
-                  <p className="mt-1 text-xs text-slate-300">
-                    Clinical finish with Stockfish 19 tactical precision.
-                  </p>
+                  <p className="mt-1 text-xs text-slate-300">{outcomeSubtitle}</p>
 
                   <div className="mt-4 grid grid-cols-2 gap-3 text-left">
                     <div className="glass-subcard rounded-xl px-3 py-2">
@@ -711,20 +1148,32 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => startNewMatch(userColor)}
-                    className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-400 via-emerald-400 to-cyan-400 px-5 py-2.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-lg transition hover:brightness-110"
-                  >
-                    <RotateCcw className="h-4 w-4" />
-                    New Match
-                  </button>
+                  <div className="mt-4 flex items-center gap-2">
+                    {canUndo && (
+                      <button
+                        type="button"
+                        onClick={handleUndo}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/8 px-4 py-2.5 text-xs font-semibold text-slate-200 transition hover:bg-white/15"
+                      >
+                        <Undo2 className="h-4 w-4 text-cyan-300" />
+                        Undo
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => startNewMatch(userColor)}
+                      className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-400 via-emerald-400 to-cyan-400 px-5 py-2.5 text-xs font-extrabold tracking-wide text-slate-950 shadow-lg transition hover:brightness-110"
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                      New Match
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
           </div>
 
-          {/* User Bottom Strip (Always Downside) */}
+          {/* Bottom Board Strip */}
           <div className="relative z-10 mx-auto mt-2.5 flex w-full max-w-[min(74vh,680px)] items-center justify-between px-1">
             <div className="flex items-center gap-2">
               <span
@@ -733,7 +1182,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
                 }`}
               />
               <span className="text-xs font-semibold text-white">
-                You ({userColor === 'w' ? 'White' : 'Black'} • Bottom)
+                {gameMode === 'racing_kings'
+                  ? `You: ${userColor === 'w' ? 'White' : 'Black'} • Start Ranks 1–2`
+                  : `You (${userColor === 'w' ? 'White' : 'Black'} • Bottom)`}
               </span>
               <span className="rounded bg-white/8 px-2 py-0.5 font-mono text-[11px] text-slate-300">
                 Material:{' '}
@@ -753,6 +1204,7 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
         {/* 3/10 (30%) Tactical Intelligence Sidebar */}
         <div className="w-full lg:h-[calc(100vh-5.75rem)] lg:w-[30%]">
           <TacticalSidebar
+            gameMode={gameMode}
             userColor={userColor}
             turn={currentTurn}
             fullTimelineMoves={fullTimelineMoves}
@@ -772,8 +1224,9 @@ export const ChessWorkspace: React.FC<ChessWorkspaceProps> = ({
             latestMoveGrade={latestMoveGrade}
             greatOrBestCount={greatOrBestCount}
             tacticalScan={tacticalScan}
-            engineReady={engineReady}
+            engineReady={activeEngineReady}
             engineError={engineError}
+            matchOutcome={matchOutcome}
           />
         </div>
       </main>

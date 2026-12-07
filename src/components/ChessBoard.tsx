@@ -1,7 +1,14 @@
-import React, { useMemo, useState } from 'react';
-import { Crown } from 'lucide-react';
-import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Crown, Flag } from 'lucide-react';
+import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
 import type { MoveGradeInfo } from '../engine/moveGrading';
+import {
+  getRacingKingsLegalMoves,
+  parseRacingKingsFen,
+  pieceCodeToInfo,
+  squareToIdx,
+  type GameVariant,
+} from '../engine/racingKingsRules';
 import type {
   DangerSquareInfo,
   EnemyAttackArrow,
@@ -19,9 +26,17 @@ export interface PersistentArrow {
   phase: 'active' | 'locked';
 }
 
+interface SimpleLegalMove {
+  from: Square;
+  to: Square;
+  promotion?: PieceSymbol;
+}
+
 interface ChessBoardProps {
   fen: string;
   userColor: Color;
+  variant?: GameVariant;
+  whiteOnEighth?: boolean;
   lastMove: { from: Square; to: Square; color?: Color } | null;
   persistentArrow: PersistentArrow | null;
   enemyAttackArrows?: EnemyAttackArrow[];
@@ -31,6 +46,7 @@ interface ChessBoardProps {
   victoryHighlight: {
     userKingSquare: Square | null;
     matingPieceSquare: Square | null;
+    equalizerKingSquares?: Square[];
   } | null;
   disabled?: boolean;
   onMove: (from: Square, to: Square, promotion?: PieceSymbol) => boolean;
@@ -122,6 +138,8 @@ function computeArrowGeometry(
 export const ChessBoard: React.FC<ChessBoardProps> = ({
   fen,
   userColor,
+  variant = 'standard',
+  whiteOnEighth = false,
   lastMove,
   persistentArrow,
   enemyAttackArrows = [],
@@ -139,25 +157,81 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     color: Color;
   } | null>(null);
 
-  const chess = useMemo(() => new Chess(fen), [fen]);
-  const turn = chess.turn();
-  const isCheck = chess.inCheck();
+  useEffect(() => {
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+  }, [fen, variant]);
+
+  // Racing Kings always shows Rank 1 at bottom and Rank 8 at top for both White and Black
+  const boardOrientation: Color = variant === 'racing_kings' ? 'w' : userColor;
+
+  const standardChess = useMemo(
+    () => (variant === 'standard' ? new Chess(fen) : null),
+    [fen, variant]
+  );
+
+  const rkState = useMemo(
+    () =>
+      variant === 'racing_kings'
+        ? parseRacingKingsFen(fen, whiteOnEighth)
+        : null,
+    [fen, variant, whiteOnEighth]
+  );
+
+  const turn: Color =
+    variant === 'racing_kings' ? (rkState?.turn ?? 'w') : (standardChess?.turn() ?? 'w');
+  const isCheck = variant === 'standard' ? Boolean(standardChess?.inCheck()) : false;
+
+  const getPieceAt = (sq: Square): { color: Color; type: PieceSymbol } | null => {
+    if (variant === 'racing_kings' && rkState) {
+      return pieceCodeToInfo(rkState.board[squareToIdx(sq)]);
+    }
+    const cell = standardChess?.get(sq);
+    return cell ? { color: cell.color, type: cell.type } : null;
+  };
+
+  const getLegalMovesForSquare = (sq: Square): SimpleLegalMove[] => {
+    if (variant === 'racing_kings') {
+      return getRacingKingsLegalMoves(fen, { square: sq, whiteOnEighth }).map((m) => ({
+        from: m.from,
+        to: m.to,
+        promotion: m.promotion,
+      }));
+    }
+    if (!standardChess) return [];
+    return standardChess.moves({ square: sq, verbose: true }).map((m) => ({
+      from: m.from,
+      to: m.to,
+      promotion: m.promotion,
+    }));
+  };
 
   const legalMovesForSelected = useMemo(() => {
-    if (!selectedSquare || disabled) return new Map<Square, Move[]>();
-    const moves = chess.moves({ square: selectedSquare, verbose: true });
-    const map = new Map<Square, Move[]>();
+    if (!selectedSquare || disabled) return new Map<Square, SimpleLegalMove[]>();
+    const moves =
+      variant === 'racing_kings'
+        ? getRacingKingsLegalMoves(fen, { square: selectedSquare, whiteOnEighth }).map((m) => ({
+            from: m.from,
+            to: m.to,
+            promotion: m.promotion,
+          }))
+        : (standardChess?.moves({ square: selectedSquare, verbose: true }) ?? []).map((m) => ({
+            from: m.from,
+            to: m.to,
+            promotion: m.promotion,
+          }));
+    const map = new Map<Square, SimpleLegalMove[]>();
     for (const m of moves) {
       const existing = map.get(m.to) || [];
       existing.push(m);
       map.set(m.to, existing);
     }
     return map;
-  }, [chess, disabled, selectedSquare]);
+  }, [disabled, fen, selectedSquare, standardChess, variant, whiteOnEighth]);
 
   const checkedKingSquare = useMemo(() => {
-    if (!isCheck) return null;
-    const board = chess.board();
+    if (!isCheck || !standardChess) return null;
+    const board = standardChess.board();
     for (let r = 0; r < 8; r++) {
       for (let f = 0; f < 8; f++) {
         const piece = board[r][f];
@@ -167,16 +241,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }
     }
     return null;
-  }, [chess, isCheck, turn]);
+  }, [isCheck, standardChess, turn]);
 
   function attemptMove(from: Square, to: Square): void {
     if (disabled) return;
-    const moves = chess.moves({ square: from, verbose: true });
+    const moves = getLegalMovesForSquare(from);
     const matching = moves.filter((m) => m.to === to);
     if (matching.length === 0) return;
 
     if (matching.some((m) => m.promotion)) {
-      const piece = chess.get(from);
+      const piece = getPieceAt(from);
       setPendingPromotion({ from, to, color: piece?.color ?? turn });
       return;
     }
@@ -201,7 +275,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }
     }
 
-    const piece = chess.get(sq);
+    const piece = getPieceAt(sq);
     if (piece && piece.color === turn) {
       setSelectedSquare(sq);
     } else {
@@ -214,7 +288,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       e.preventDefault();
       return;
     }
-    const piece = chess.get(sq);
+    const piece = getPieceAt(sq);
     if (!piece || piece.color !== turn) {
       e.preventDefault();
       return;
@@ -230,7 +304,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const fromSq = (e.dataTransfer.getData('text/plain') || selectedSquare) as Square | '';
     if (!fromSq) return;
     if (fromSq === targetSq) return;
-    const moves = chess.moves({ square: fromSq, verbose: true });
+    const moves = getLegalMovesForSquare(fromSq);
     if (moves.some((m) => m.to === targetSq)) {
       attemptMove(fromSq, targetSq);
     }
@@ -248,21 +322,21 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     () =>
       enemyAttackArrows.map((atk) => ({
         atk,
-        geom: computeArrowGeometry(atk.from, atk.to, userColor, 0, {
+        geom: computeArrowGeometry(atk.from, atk.to, boardOrientation, 0, {
           headLen: atk.kind === 'piece_attack' ? 22 : 18,
           headHalfW: atk.kind === 'piece_attack' ? 12 : 10,
           startTrim: 20,
           endTrim: 12,
         }),
       })),
-    [enemyAttackArrows, userColor]
+    [boardOrientation, enemyAttackArrows]
   );
 
   const bestGeom = persistentArrow
     ? computeArrowGeometry(
         persistentArrow.from,
         persistentArrow.to,
-        userColor,
+        boardOrientation,
         0
       )
     : null;
@@ -273,9 +347,23 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
   return (
     <div className="relative mx-auto aspect-square w-full max-w-[min(74vh,680px)] select-none">
+      {/* Subtle Gold 8th Rank Finish Line Indicator (Racing Kings Mode) */}
+      {variant === 'racing_kings' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-3.5 inset-x-3 z-30 flex items-center justify-center"
+        >
+          <div className="flex items-center gap-1.5 rounded-full border border-amber-300/60 bg-slate-950/90 px-3 py-0.5 text-[10px] font-extrabold tracking-[0.16em] text-amber-300 uppercase shadow-[0_0_16px_rgba(251,191,36,0.32)] backdrop-blur-md">
+            <Flag className="h-2.5 w-2.5 text-amber-300" />
+            <span>8th Rank Finish Line</span>
+          </div>
+        </div>
+      )}
+
       {/* GPU-accelerated Canvas Volumetric Aura & Particle Layer directly behind/around board */}
       <BoardEffectsLayer
         userColor={userColor}
+        boardOrientation={boardOrientation}
         moveEffect={moveEffect}
         victoryActive={Boolean(victoryHighlight)}
       />
@@ -287,14 +375,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             ? 'border-amber-300/65 shadow-[0_0_55px_rgba(251,191,36,0.35),0_24px_70px_rgba(0,0,0,0.72)]'
             : moveEffect && (moveEffect.grade === 'great' || moveEffect.grade === 'best')
               ? 'border-emerald-300/50 shadow-[0_0_40px_rgba(16,185,129,0.28),0_24px_70px_rgba(0,0,0,0.68)]'
-              : 'border-white/15 shadow-[0_24px_70px_rgba(0,0,0,0.68)]'
+              : variant === 'racing_kings'
+                ? 'border-amber-300/35 shadow-[0_24px_70px_rgba(0,0,0,0.68)]'
+                : 'border-white/15 shadow-[0_24px_70px_rgba(0,0,0,0.68)]'
         }`}
       >
         <div className="grid h-full w-full grid-cols-8 grid-rows-8">
           {Array.from({ length: 64 }, (_, idx) => {
             const row = Math.floor(idx / 8);
             const col = idx % 8;
-            const sq = gridIndexToSquare(row, col, userColor);
+            const sq = gridIndexToSquare(row, col, boardOrientation);
             const fileIdx = sq.charCodeAt(0) - 97;
             const rankIdx = Number(sq[1]) - 1;
             const isLight = (fileIdx + rankIdx) % 2 === 1;
@@ -305,15 +395,27 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const isCheckedKing = checkedKingSquare === sq;
             const legalTargets = legalMovesForSelected.get(sq);
             const isLegalTarget = Boolean(legalTargets && legalTargets.length > 0);
-            const piece = chess.get(sq);
+            const piece = getPieceAt(sq);
 
             const isArrowOrigin = persistentArrow?.from === sq;
             const isArrowTarget = persistentArrow?.to === sq;
             const isLockedPhase = persistentArrow?.phase === 'locked';
 
-            const isVictoryKing = victoryHighlight?.userKingSquare === sq;
+            const isVictoryKing =
+              victoryHighlight?.userKingSquare === sq ||
+              Boolean(victoryHighlight?.equalizerKingSquares?.includes(sq));
             const isVictoryMatePiece = victoryHighlight?.matingPieceSquare === sq;
             const dangerInfo = !victoryHighlight ? dangerSquareMap.get(sq) : undefined;
+            const isBlockedFinishOnly = Boolean(
+              dangerInfo?.isBlockedFinishSquare &&
+                !dangerInfo.isAttacked &&
+                !dangerInfo.isPinned
+            );
+            const isPieceAttackDanger = Boolean(
+              dangerInfo &&
+                (dangerInfo.isAttacked || dangerInfo.isPinned || dangerInfo.isHanging)
+            );
+            const isFinishRankSquare = variant === 'racing_kings' && rankIdx === 7;
 
             const isBadgeSquare =
               showTopBadge &&
@@ -343,7 +445,12 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 }}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => handleDrop(e, sq)}
-                style={{ backgroundColor: bgColor }}
+                style={{
+                  backgroundColor: bgColor,
+                  boxShadow: isFinishRankSquare
+                    ? 'inset 0 3px 0 rgba(251, 191, 36, 0.72), inset 0 -1.5px 0 rgba(251, 191, 36, 0.32)'
+                    : undefined,
+                }}
                 className="relative flex items-center justify-center transition-colors duration-100 focus:outline-none"
               >
                 {/* Checked King crimson radial spotlight */}
@@ -357,8 +464,29 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   />
                 )}
 
+                {/* Blocked Rank 7/8 Finish Square Red Danger Zone (Racing Kings) */}
+                {isBlockedFinishOnly && dangerInfo && (
+                  <>
+                    <div
+                      className="pointer-events-none absolute inset-[2%] z-5 rounded-[3px] border-[1.5px] border-red-500/80"
+                      style={{
+                        backgroundColor:
+                          rankIdx === 7
+                            ? 'rgba(220, 38, 38, 0.34)'
+                            : 'rgba(239, 68, 68, 0.22)',
+                      }}
+                    />
+                    <span
+                      className="pointer-events-none absolute top-0.5 right-0.5 z-25 rounded bg-[#DC2626]/90 px-1 py-[1px] text-[8px] leading-none font-extrabold text-white shadow"
+                      title={`Blocked by opponent attack (Rank ${rankIdx + 1} off-limits for your King)`}
+                    >
+                      ✕
+                    </span>
+                  </>
+                )}
+
                 {/* Pulsing Crimson Danger Border & Red Tint on Attacked / Hanging / Pinned User Pieces */}
-                {dangerInfo && !isCheckedKing && (
+                {isPieceAttackDanger && dangerInfo && !isCheckedKing && (
                   <div
                     className="animate-danger-pulse pointer-events-none absolute inset-[2%] z-5 rounded-[4px] border-[2.5px] border-[#EF4444]"
                     style={{

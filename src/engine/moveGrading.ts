@@ -37,10 +37,23 @@ export function evaluateUserMoveFromPreAnalysis(params: {
   to: Square;
   preAnalysis: EngineAnalysisResult | null;
   isCheckmate?: boolean;
+  isRaceWin?: boolean;
+  engineLabel?: string;
 }): MoveGradeInfo {
-  const { moveNumber, piece, uci, san, from, to, preAnalysis, isCheckmate } = params;
+  const {
+    moveNumber,
+    piece,
+    uci,
+    san,
+    from,
+    to,
+    preAnalysis,
+    isCheckmate,
+    isRaceWin,
+    engineLabel = 'Stockfish 19',
+  } = params;
 
-  if (isCheckmate) {
+  if (isCheckmate || isRaceWin) {
     return {
       moveNumber,
       piece,
@@ -53,7 +66,9 @@ export function evaluateUserMoveFromPreAnalysis(params: {
       shortGlyph: '!',
       cpLoss: 0,
       cpGain: 3000,
-      reason: 'Delivers immediate checkmate!',
+      reason: isRaceWin
+        ? 'Reaches the 8th Rank finish line for victory!'
+        : 'Delivers immediate checkmate!',
       preEvalCp: preAnalysis?.evalCpForUser ?? null,
       preMateIn: preAnalysis?.mateInForUser ?? null,
       finalized: true,
@@ -73,7 +88,7 @@ export function evaluateUserMoveFromPreAnalysis(params: {
       shortGlyph: '•',
       cpLoss: 0,
       cpGain: 0,
-      reason: 'Verifying centipawn precision with Stockfish 19…',
+      reason: `Verifying centipawn precision with ${engineLabel}…`,
       preEvalCp: null,
       preMateIn: null,
       finalized: false,
@@ -93,6 +108,8 @@ export function evaluateUserMoveFromPreAnalysis(params: {
         : 0;
 
     if (topPv.mateInForUser !== null && topPv.mateInForUser > 0) {
+      const isRk = engineLabel !== 'Stockfish 19';
+      const winMoves = isRk ? Math.ceil(topPv.mateInForUser / 2) : topPv.mateInForUser;
       return {
         moveNumber,
         piece,
@@ -105,7 +122,9 @@ export function evaluateUserMoveFromPreAnalysis(params: {
         shortGlyph: '!',
         cpLoss: 0,
         cpGain: 0,
-        reason: `Forces checkmate in ${topPv.mateInForUser} move${topPv.mateInForUser === 1 ? '' : 's'}.`,
+        reason: isRk
+          ? `Forces 8th-Rank finish in ${winMoves} move${winMoves === 1 ? '' : 's'}.`
+          : `Forces checkmate in ${topPv.mateInForUser} move${topPv.mateInForUser === 1 ? '' : 's'}.`,
         preEvalCp: preAnalysis.evalCpForUser,
         preMateIn: preAnalysis.mateInForUser,
         finalized: true,
@@ -144,7 +163,7 @@ export function evaluateUserMoveFromPreAnalysis(params: {
       shortGlyph: '★',
       cpLoss: 0,
       cpGain: 0,
-      reason: 'Matches Stockfish 19 top recommendation (0 cp loss).',
+      reason: `Matches ${engineLabel} top recommendation (0 cp loss).`,
       preEvalCp: preAnalysis.evalCpForUser,
       preMateIn: preAnalysis.mateInForUser,
       finalized: true,
@@ -171,7 +190,7 @@ export function evaluateUserMoveFromPreAnalysis(params: {
         shortGlyph: '★',
         cpLoss,
         cpGain: 0,
-        reason: `Top-tier accuracy (${cpLoss} cp loss vs Stockfish #1).`,
+        reason: `Top-tier accuracy (${cpLoss} cp loss vs ${engineLabel} #1).`,
         preEvalCp: preAnalysis.evalCpForUser,
         preMateIn: preAnalysis.mateInForUser,
         finalized: true,
@@ -240,11 +259,13 @@ export function evaluateUserMoveFromPreAnalysis(params: {
 export function finalizeMoveGradeFromPostEval(
   current: MoveGradeInfo,
   postEvalCp: number | null,
-  postMateIn: number | null
+  postMateIn: number | null,
+  isRacingKings = false
 ): MoveGradeInfo {
   if (current.finalized) return current;
 
   if (postMateIn !== null && postMateIn > 0) {
+    const winMoves = isRacingKings ? Math.ceil(postMateIn / 2) : postMateIn;
     return {
       ...current,
       grade: 'great',
@@ -252,7 +273,9 @@ export function finalizeMoveGradeFromPostEval(
       shortGlyph: '!',
       cpLoss: 0,
       cpGain: 500,
-      reason: `Unlocks forced mate in ${postMateIn}.`,
+      reason: isRacingKings
+        ? `Unlocks forced 8th-Rank win in ${winMoves} move${winMoves === 1 ? '' : 's'}.`
+        : `Unlocks forced mate in ${postMateIn}.`,
       finalized: true,
     };
   }

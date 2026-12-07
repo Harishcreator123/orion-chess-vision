@@ -69,6 +69,7 @@ export interface EngineAnalysisResult {
     to: Square;
   } | null;
   pvLines: EnginePvLine[];
+  engineName?: 'stockfish' | 'racing_kings';
 }
 
 const MAIN_ANALYSIS_BUDGET_MS = 4200;

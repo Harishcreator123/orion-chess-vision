@@ -6,8 +6,8 @@ import {
   BP,
   BQ,
   BR,
+  computeShortestSafeKingPath,
   fastMoveToRacingKingsMove,
-  getAttackedSquaresMask,
   getRacingKingsLegalMovesFast,
   getRacingKingsStatus,
   idxToSquare,
@@ -15,6 +15,7 @@ import {
   KING_ATTACKS,
   KNIGHT_ATTACKS,
   parseRacingKingsFen,
+  squareToIdx,
   type FastMove,
   type RacingKingsBoardState,
   WB,
@@ -31,9 +32,10 @@ import type {
   EnginePvLine,
 } from './stockfishService';
 
-export const RACING_KINGS_WIN_SCORE = 100_000;
+export const RACING_KINGS_WIN_SCORE = 30_000;
+const WIN_PLY_STEP = 40;
 const SEARCH_INF = 1_000_000;
-const WIN_THRESHOLD = 90_000;
+const WIN_THRESHOLD = 25_000;
 const MAX_PLY = 64;
 const TT_SIZE = 1 << 19; // 524,288 entries
 const TT_MASK = TT_SIZE - 1;
@@ -147,15 +149,23 @@ function packedToUci(m: number): string {
 }
 
 function scoreToTT(score: number, ply: number): number {
-  if (score > WIN_THRESHOLD) return score + ply;
-  if (score < -WIN_THRESHOLD) return score - ply;
+  if (score > WIN_THRESHOLD) return score + ply * WIN_PLY_STEP;
+  if (score < -WIN_THRESHOLD) return score - ply * WIN_PLY_STEP;
   return score;
 }
 
 function scoreFromTT(score: number, ply: number): number {
-  if (score > WIN_THRESHOLD) return score - ply;
-  if (score < -WIN_THRESHOLD) return score + ply;
+  if (score > WIN_THRESHOLD) return score - ply * WIN_PLY_STEP;
+  if (score < -WIN_THRESHOLD) return score + ply * WIN_PLY_STEP;
   return score;
+}
+
+function winScoreAtPly(ply: number): number {
+  return RACING_KINGS_WIN_SCORE - ply * WIN_PLY_STEP;
+}
+
+function winPliesFromScore(score: number): number {
+  return Math.max(1, Math.round((RACING_KINGS_WIN_SCORE - Math.abs(score)) / WIN_PLY_STEP));
 }
 
 export interface RacingKingsEvalBreakdown {
@@ -174,8 +184,115 @@ export interface RacingKingsEvalBreakdown {
 // Pre-allocated evaluation scratch arrays (single-threaded per worker / engine instance)
 const evalAtkW = new Uint8Array(64);
 const evalAtkB = new Uint8Array(64);
+const evalPieceAtkW = new Uint8Array(64);
+const evalPieceAtkB = new Uint8Array(64);
 const evalBfsDist = new Int8Array(64);
 const evalBfsQueue = new Uint8Array(64);
+
+function populateAttackMasksWithEscort(board: Int8Array): void {
+  evalAtkW.fill(0);
+  evalAtkB.fill(0);
+  evalPieceAtkW.fill(0);
+  evalPieceAtkB.fill(0);
+
+  for (let sq = 0; sq < 64; sq++) {
+    const p = board[sq];
+    if (p === 0) continue;
+    const isWhite = p > 0;
+    const abs = Math.abs(p);
+    const f = sq & 7;
+    const r = sq >> 3;
+    const allMask = isWhite ? evalAtkW : evalAtkB;
+    const pieceMask = isWhite ? evalPieceAtkW : evalPieceAtkB;
+
+    if (abs === WN) {
+      const targets = KNIGHT_ATTACKS[sq];
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        allMask[t] = 1;
+        pieceMask[t] = 1;
+      }
+    } else if (abs === WK) {
+      const targets = KING_ATTACKS[sq];
+      for (let i = 0; i < targets.length; i++) {
+        allMask[targets[i]] = 1;
+      }
+    } else if (abs === WP) {
+      const nr = isWhite ? r + 1 : r - 1;
+      if (nr >= 0 && nr < 8) {
+        if (f > 0) {
+          allMask[(nr << 3) | (f - 1)] = 1;
+          pieceMask[(nr << 3) | (f - 1)] = 1;
+        }
+        if (f < 7) {
+          allMask[(nr << 3) | (f + 1)] = 1;
+          pieceMask[(nr << 3) | (f + 1)] = 1;
+        }
+      }
+    } else {
+      const dirs = abs === WR ? ORTHO_DIRS : abs === WB ? DIAG_DIRS : ALL_DIRS;
+      for (let d = 0; d < dirs.length; d++) {
+        const [df, dr] = dirs[d];
+        let nf = f + df;
+        let nr = r + dr;
+        while (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
+          const nsq = (nr << 3) | nf;
+          allMask[nsq] = 1;
+          pieceMask[nsq] = 1;
+          if (board[nsq] !== 0) break;
+          nf += df;
+          nr += dr;
+        }
+      }
+    }
+  }
+}
+
+function computeKingEscortBonus(
+  kingSq: number,
+  pieceAtkMask: Uint8Array,
+  board: Int8Array,
+  isWhite: boolean
+): number {
+  if (kingSq < 0) return 0;
+  const kr = kingSq >> 3;
+  const kf = kingSq & 7;
+  if (kr >= 7) return 0;
+
+  let protectedFwdSquares = 0;
+  const nextRank = kr + 1;
+  for (let df = -1; df <= 1; df++) {
+    const nf = kf + df;
+    if (nf < 0 || nf > 7) continue;
+    const sq = (nextRank << 3) | nf;
+    if (pieceAtkMask[sq] !== 0) {
+      protectedFwdSquares++;
+    }
+  }
+
+  // Side-by-side escort pieces on same rank or immediately flanking King
+  let flankSupport = 0;
+  for (const df of [-1, 1]) {
+    const nf = kf + df;
+    if (nf < 0 || nf > 7) continue;
+    const sideSq = (kr << 3) | nf;
+    const occ = board[sideSq];
+    if ((occ !== 0 && (isWhite ? occ > 0 : occ < 0)) || pieceAtkMask[sideSq] !== 0) {
+      flankSupport++;
+    }
+  }
+
+  if (protectedFwdSquares === 0) {
+    return flankSupport > 0 ? 25 : 0;
+  }
+  if (protectedFwdSquares === 1) {
+    return 65 + (flankSupport > 0 ? 15 : 0);
+  }
+  if (protectedFwdSquares === 2) {
+    return 100 + (flankSupport > 0 ? 15 : 0);
+  }
+  return 130;
+}
 
 function fastKingBfs(
   board: Int8Array,
@@ -215,13 +332,16 @@ function fastKingBfs(
   return 99;
 }
 
-const RANK_PROXIMITY_BONUS = [650, 410, 250, 150, 85, 42, 16, 4, 0] as const;
-const KING_RANK_BONUS = [0, 12, 38, 82, 145, 235, 360, 620] as const;
+// Exponential King Rank Advancement (Rank 1..8) + Shortest Safe Path penalty (-140 cp/step)
+const KING_RANK_BONUS = [0, 45, 110, 210, 350, 560, 900, 10_000] as const;
+const BFS_STEP_PENALTY_CP = 140;
 
 /**
  * Evaluates a Racing Kings position using:
  * - Material & piece activity
- * - Shortest Safe King Path (BFS across non-enemy-attacked squares) + Clear-Lane BFS
+ * - Exponential King Rank Advancement (+45..+10000)
+ * - Shortest Safe King Path BFS (-140 cp per step away from Rank 8) + Clear-Lane BFS
+ * - Escort / Shielded King Bonus (+65 to +130 cp for friendly pieces covering forward squares)
  * - Exact Race-Tempo & Equalizer offset lookahead
  * - Rank 7 & Rank 8 blockade control near opponent's King
  */
@@ -230,8 +350,7 @@ export function evaluateRacingKingsPosition(
 ): RacingKingsEvalBreakdown {
   const { board, turn, whiteKingSq, blackKingSq } = state;
 
-  getAttackedSquaresMask(board, 'w', evalAtkW);
-  getAttackedSquaresMask(board, 'b', evalAtkB);
+  populateAttackMasksWithEscort(board);
 
   let materialDiff = 0;
   let pieceActivityDiff = 0;
@@ -246,7 +365,6 @@ export function evaluateRacingKingsPosition(
     const file = sq & 7;
     const val = PIECE_VALUES_CP[abs];
     const centerFileBonus = file >= 2 && file <= 5 ? 8 : 0;
-    // Encourage active rank 3..7 piece placement and penalize sitting tangled on rank 1..2
     const rankAct =
       rank === 0 ? -10 : rank === 1 ? -4 : rank >= 5 ? 16 : rank >= 2 ? 10 : 0;
 
@@ -266,7 +384,7 @@ export function evaluateRacingKingsPosition(
 
   let whiteScore = materialDiff + pieceActivityDiff;
 
-  // King Rank advancement
+  // Exponential King Rank advancement (Rank 2 -> 8)
   const wKingRank = whiteKingSq >= 0 ? whiteKingSq >> 3 : 0;
   const bKingRank = blackKingSq >= 0 ? blackKingSq >> 3 : 0;
   const wKingFile = whiteKingSq >= 0 ? whiteKingSq & 7 : 7;
@@ -274,24 +392,29 @@ export function evaluateRacingKingsPosition(
 
   whiteScore += KING_RANK_BONUS[wKingRank] - KING_RANK_BONUS[bKingRank];
 
-  // Shortest Safe King Path (BFS) evaluation
-  const wProx = wSafeSteps >= 99 ? -680 : RANK_PROXIMITY_BONUS[Math.min(8, wSafeSteps)];
-  const bProx = bSafeSteps >= 99 ? -680 : RANK_PROXIMITY_BONUS[Math.min(8, bSafeSteps)];
-  whiteScore += wProx - bProx;
+  // Shortest Safe King Path (BFS): -140 cp per step away from Rank 8
+  const wBfsPenalty = wSafeSteps >= 99 ? 1400 : wSafeSteps * BFS_STEP_PENALTY_CP;
+  const bBfsPenalty = bSafeSteps >= 99 ? 1400 : bSafeSteps * BFS_STEP_PENALTY_CP;
+  whiteScore += bBfsPenalty - wBfsPenalty;
+
+  // Escort / Shielded King Bonus (+65 to +130 cp for protecting forward King squares)
+  const wEscort = computeKingEscortBonus(whiteKingSq, evalPieceAtkW, board, true);
+  const bEscort = computeKingEscortBonus(blackKingSq, evalPieceAtkB, board, false);
+  whiteScore += wEscort - bEscort;
 
   // Clear-lane penalty if friendly pieces obstruct King's shortest lane
   if (wSafeSteps < 99) {
     if (wClearSteps >= 99) {
-      whiteScore -= 58;
+      whiteScore -= 70;
     } else if (wClearSteps > wSafeSteps) {
-      whiteScore -= (wClearSteps - wSafeSteps) * 28;
+      whiteScore -= (wClearSteps - wSafeSteps) * 34;
     }
   }
   if (bSafeSteps < 99) {
     if (bClearSteps >= 99) {
-      whiteScore += 58;
+      whiteScore += 70;
     } else if (bClearSteps > bSafeSteps) {
-      whiteScore += (bClearSteps - bSafeSteps) * 28;
+      whiteScore += (bClearSteps - bSafeSteps) * 34;
     }
   }
 
@@ -405,6 +528,151 @@ export interface RacingKingsSearchOutput {
   bestMove: EngineBestMove | null;
   pureBestMove: EngineBestMove | null;
   evalBreakdown: RacingKingsEvalBreakdown;
+}
+
+function hasSafeKingForwardStep(
+  board: Int8Array,
+  turn: Color,
+  ownKingSq: number,
+  oppKingSq: number
+): boolean {
+  if (ownKingSq < 0) return false;
+  const kr = ownKingSq >> 3;
+  const kf = ownKingSq & 7;
+  if (kr >= 7) return false;
+
+  const isWhite = turn === 'w';
+  const oppColor: Color = isWhite ? 'b' : 'w';
+  const nextRank = kr + 1;
+
+  for (let df = -1; df <= 1; df++) {
+    const nf = kf + df;
+    if (nf < 0 || nf > 7) continue;
+    const to = (nextRank << 3) | nf;
+    if (to === oppKingSq) continue;
+    const occ = board[to];
+    if (occ !== 0 && (isWhite ? occ > 0 : occ < 0)) continue;
+
+    const origFrom = board[ownKingSq];
+    board[ownKingSq] = 0;
+    board[to] = origFrom;
+    const selfChk = isSquareAttackedBy(board, to, oppColor);
+    const oppChk =
+      !selfChk && oppKingSq >= 0 && isSquareAttackedBy(board, oppKingSq, turn);
+    board[ownKingSq] = origFrom;
+    board[to] = occ;
+
+    if (!selfChk && !oppChk) return true;
+  }
+  return false;
+}
+
+function doesPieceShieldSquare(pieceAbs: number, fromSq: number, targetSq: number): boolean {
+  if (fromSq === targetSq || pieceAbs === WK) return false;
+  const ff = fromSq & 7;
+  const fr = fromSq >> 3;
+  const tf = targetSq & 7;
+  const tr = targetSq >> 3;
+  const df = Math.abs(ff - tf);
+  const dr = Math.abs(fr - tr);
+  if (pieceAbs === WN) return df * dr === 2;
+  if (pieceAbs === WB) return df === dr;
+  if (pieceAbs === WR) return df === 0 || dr === 0;
+  if (pieceAbs === WQ) return df === 0 || dr === 0 || df === dr;
+  return false;
+}
+
+function checkKingPathInteraction(
+  from: number,
+  to: number,
+  pieceAbs: number,
+  ownKingSq: number
+): { clearsKingForward: boolean; shieldsKingForward: boolean } {
+  if (ownKingSq < 0 || pieceAbs === WK) {
+    return { clearsKingForward: false, shieldsKingForward: false };
+  }
+  const kr = ownKingSq >> 3;
+  const kf = ownKingSq & 7;
+  if (kr >= 7) {
+    return { clearsKingForward: false, shieldsKingForward: false };
+  }
+  const nextRank = kr + 1;
+  const clearsKingForward =
+    (from >> 3) === nextRank && Math.abs((from & 7) - kf) <= 1;
+
+  let shieldsKingForward = false;
+  for (let df = -1; df <= 1; df++) {
+    const nf = kf + df;
+    if (nf < 0 || nf > 7) continue;
+    const fwdSq = (nextRank << 3) | nf;
+    if (doesPieceShieldSquare(pieceAbs, to, fwdSq)) {
+      shieldsKingForward = true;
+      break;
+    }
+  }
+  return { clearsKingForward, shieldsKingForward };
+}
+
+/**
+ * Scores a Racing Kings move for alpha-beta move ordering:
+ * - Boosts King forward rank advances (+850)
+ * - Boosts moves that shield or clear the King's forward path (+550)
+ */
+export function scoreMoveForOrdering(params: {
+  from: number;
+  to: number;
+  piece: number;
+  captured: number;
+  isTtMove?: boolean;
+  isKiller?: number;
+  historyScore?: number;
+  clearsKingForward?: boolean;
+  shieldsKingForward?: boolean;
+}): number {
+  if (params.isTtMove) return 100_000;
+
+  const fromRank = params.from >> 3;
+  const toRank = params.to >> 3;
+
+  if (params.piece === WK && params.to >= 56) {
+    return 50_000;
+  }
+
+  if (params.piece === WK) {
+    if (toRank > fromRank) {
+      return 850 + toRank * 80 + (params.captured !== 0 ? 400 : 0);
+    }
+    if (toRank === fromRank) {
+      return 120 + (params.captured !== 0 ? 250 : 0);
+    }
+    return -100;
+  }
+
+  const pathBonus =
+    params.clearsKingForward || params.shieldsKingForward ? 550 : 0;
+
+  if (params.captured !== 0) {
+    const victimVal = PIECE_VALUES_CP[params.captured];
+    const attackerPenalty = Math.floor(PIECE_VALUES_CP[params.piece] / 4);
+    return (
+      450 +
+      victimVal -
+      attackerPenalty +
+      pathBonus +
+      (toRank >= 5 ? 180 : 0)
+    );
+  }
+
+  let score = pathBonus;
+  if (params.isKiller === 1) score += 350;
+  else if (params.isKiller === 2) score += 300;
+
+  if (fromRank <= 1 && toRank >= 2) score += 90;
+  if (toRank >= 5) score += 70;
+  if (params.historyScore) {
+    score += Math.min(250, Math.floor(params.historyScore / 1000));
+  }
+  return score;
 }
 
 /**
@@ -683,56 +951,34 @@ export class RacingKingsSearcher {
     const k1 = this.killers1[ply];
     const k2 = this.killers2[ply];
     const isWhite = this.turn === 'w';
+    const ownKingSq = isWhite ? this.whiteKingSq : this.blackKingSq;
 
     for (let i = 0; i < count; i++) {
       const m = list[i];
-      if (m === ttMove) {
-        scores[i] = 20_000_000;
-        continue;
-      }
-
       const from = unpackMoveFrom(m);
       const to = unpackMoveTo(m);
       const piece = unpackMovePiece(m);
       const captured = unpackMoveCaptured(m);
-      const toRank = to >> 3;
-      const fromRank = from >> 3;
-
-      if (piece === WK && to >= 56) {
-        scores[i] = 15_000_000;
-        continue;
-      }
-
-      if (captured !== 0) {
-        // MVV-LVA + bonus for removing active piece near upper ranks
-        const victimVal = PIECE_VALUES_CP[captured];
-        const attackerVal = piece === WK ? 150 : PIECE_VALUES_CP[piece];
-        scores[i] = 5_000_000 + victimVal * 12 - attackerVal + (toRank >= 5 ? 350 : 0);
-        continue;
-      }
-
-      let s = 0;
-      if (m === k1) s += 2_000_000;
-      else if (m === k2) s += 1_800_000;
-
-      if (piece === WK) {
-        if (toRank > fromRank) {
-          s += 900_000 + toRank * 40_000;
-        } else if (toRank === fromRank) {
-          s += 250_000;
-        } else {
-          s -= 50_000;
-        }
-      } else {
-        // Reward moving pieces off Rank 1/2 and aiming up toward Rank 7/8 blockade
-        if (fromRank <= 1 && toRank >= 2) s += 120_000;
-        if (toRank >= 5) s += 80_000;
-      }
-
+      const { clearsKingForward, shieldsKingForward } = checkKingPathInteraction(
+        from,
+        to,
+        piece,
+        ownKingSq
+      );
       const signedPiece = isWhite ? piece : -piece;
       const hIdx = (signedPiece + 6) * 64 + to;
-      s += this.historyHeuristic[hIdx];
-      scores[i] = s;
+
+      scores[i] = scoreMoveForOrdering({
+        from,
+        to,
+        piece,
+        captured,
+        isTtMove: m === ttMove,
+        isKiller: m === k1 ? 1 : m === k2 ? 2 : 0,
+        historyScore: this.historyHeuristic[hIdx],
+        clearsKingForward,
+        shieldsKingForward,
+      });
     }
   }
 
@@ -898,7 +1144,7 @@ export class RacingKingsSearcher {
     }
 
     if (this.whiteOnEighth && this.turn === 'b') {
-      return this.hasBlackEqualizerMoveInternal() ? 0 : -(RACING_KINGS_WIN_SCORE - ply);
+      return this.hasBlackEqualizerMoveInternal() ? 0 : -winScoreAtPly(ply);
     }
 
     const standPat = this.evalCurrentBoardCp();
@@ -918,7 +1164,7 @@ export class RacingKingsSearcher {
 
       // Immediate Black finish on Rank 8 wins instantly
       if (this.turn === 'b' && !this.whiteOnEighth && piece === WK && to >= 56) {
-        return RACING_KINGS_WIN_SCORE - (ply + 1);
+        return winScoreAtPly(ply + 1);
       }
 
       const undo = this.makeMove(m);
@@ -951,7 +1197,7 @@ export class RacingKingsSearcher {
 
     // Exact Equalizer terminal check inside search
     if (this.whiteOnEighth && this.turn === 'b') {
-      return this.hasBlackEqualizerMoveInternal() ? 0 : -(RACING_KINGS_WIN_SCORE - ply);
+      return this.hasBlackEqualizerMoveInternal() ? 0 : -winScoreAtPly(ply);
     }
 
     if (this.halfmoveClock >= 100) {
@@ -987,19 +1233,29 @@ export class RacingKingsSearcher {
 
     this.scoreMovesAtPly(ply, count, ttMove);
 
+    const ownKingSq = this.turn === 'w' ? this.whiteKingSq : this.blackKingSq;
+    const oppKingSq = this.turn === 'w' ? this.blackKingSq : this.whiteKingSq;
+    const kingHasSafeForwardStep = hasSafeKingForwardStep(
+      this.board,
+      this.turn,
+      ownKingSq,
+      oppKingSq
+    );
+
     const origAlpha = alpha;
     let bestScore = -SEARCH_INF;
     let bestMove = 0;
 
     for (let i = 0; i < count; i++) {
       const m = this.pickNextMove(ply, i, count);
+      const from = unpackMoveFrom(m);
       const piece = unpackMovePiece(m);
       const to = unpackMoveTo(m);
       const captured = unpackMoveCaptured(m);
 
       // Immediate Black Rank-8 finish
       if (this.turn === 'b' && !this.whiteOnEighth && piece === WK && to >= 56) {
-        const winScore = RACING_KINGS_WIN_SCORE - (ply + 1);
+        const winScore = winScoreAtPly(ply + 1);
         this.pvTable[ply][ply] = m;
         this.pvLength[ply] = ply + 1;
         this.ttKey1[ttIdx] = this.h1;
@@ -1010,6 +1266,20 @@ export class RacingKingsSearcher {
         this.ttBestMove[ttIdx] = m;
         return winScore;
       }
+
+      const { clearsKingForward, shieldsKingForward } = checkKingPathInteraction(
+        from,
+        to,
+        piece,
+        ownKingSq
+      );
+      const isPassiveShuffle =
+        kingHasSafeForwardStep &&
+        piece !== WK &&
+        captured === 0 &&
+        !clearsKingForward &&
+        !shieldsKingForward &&
+        (to >> 3) < 6;
 
       const undo = this.makeMove(m);
 
@@ -1028,6 +1298,11 @@ export class RacingKingsSearcher {
 
       this.unmakeMove(m, undo);
       if (this.aborted) return 0;
+
+      // Penalize passive non-King shuffling (-35 cp/ply) when safe forward King step exists
+      if (isPassiveShuffle && Math.abs(score) <= WIN_THRESHOLD) {
+        score -= 35;
+      }
 
       if (score > bestScore) {
         bestScore = score;
@@ -1163,7 +1438,7 @@ export class RacingKingsSearcher {
     if (state.whiteOnEighth && state.turn === 'b') {
       const ranked = rootMoves.map((m, idx) => {
         const landsEighth = unpackMovePiece(m) === WK && unpackMoveTo(m) >= 56;
-        const score = landsEighth ? 0 : -(RACING_KINGS_WIN_SCORE - 1);
+        const score = landsEighth ? 0 : -winScoreAtPly(1);
         return { move: m, fast: rootFastMoves[idx], score, pv: [m] };
       });
       ranked.sort((a, b) => b.score - a.score);
@@ -1177,7 +1452,7 @@ export class RacingKingsSearcher {
               evalCpForUser: entry.score * sign,
               mateInForUser:
                 Math.abs(entry.score) > WIN_THRESHOLD
-                  ? (RACING_KINGS_WIN_SCORE - Math.abs(entry.score)) *
+                  ? winPliesFromScore(entry.score) *
                     (entry.score * sign > 0 ? 1 : -1)
                   : null,
               sanLine: [pub.san],
@@ -1259,7 +1534,7 @@ export class RacingKingsSearcher {
           const to = unpackMoveTo(m);
 
           if (state.turn === 'b' && !state.whiteOnEighth && piece === WK && to >= 56) {
-            const winScore = RACING_KINGS_WIN_SCORE - 1;
+            const winScore = winScoreAtPly(1);
             if (!bestInPass || winScore > bestInPass.score) {
               bestInPass = { move: m, score: winScore, pv: [m], depth };
               alpha = Math.max(alpha, winScore);
@@ -1312,8 +1587,8 @@ export class RacingKingsSearcher {
       currentOrder = [...depthResults.map((r) => r.move), ...remaining];
 
       // If PV1 is an unstoppable forced win in <= depth plies, no need to search deeper
-      if (Math.abs(depthResults[0].score) > WIN_THRESHOLD) {
-        const winPlies = RACING_KINGS_WIN_SCORE - Math.abs(depthResults[0].score);
+      if (depthResults[0].score > WIN_THRESHOLD) {
+        const winPlies = winPliesFromScore(depthResults[0].score);
         if (winPlies <= depth) break;
       }
     }
@@ -1328,7 +1603,7 @@ export class RacingKingsSearcher {
     const topScoreForUser = completedCandidates[0].score * sign;
     const winPliesForUser =
       Math.abs(completedCandidates[0].score) > WIN_THRESHOLD
-        ? (RACING_KINGS_WIN_SCORE - Math.abs(completedCandidates[0].score)) *
+        ? winPliesFromScore(completedCandidates[0].score) *
           (topScoreForUser > 0 ? 1 : -1)
         : null;
 
@@ -1339,7 +1614,7 @@ export class RacingKingsSearcher {
           const scoreUser = cand.score * sign;
           const mateInUser =
             Math.abs(cand.score) > WIN_THRESHOLD
-              ? (RACING_KINGS_WIN_SCORE - Math.abs(cand.score)) *
+              ? winPliesFromScore(cand.score) *
                 (scoreUser > 0 ? 1 : -1)
               : null;
           return {
@@ -1496,7 +1771,7 @@ export function racingKingsUciLineToSan(
  */
 export function selectRacingKingsOpeningVarietyMove(
   pvLines: EnginePvLine[],
-  _state: RacingKingsBoardState,
+  state: RacingKingsBoardState,
   plyCount: number,
   userColor: Color,
   playstyleMode: EnginePlaystyleMode,
@@ -1547,6 +1822,34 @@ export function selectRacingKingsOpeningVarietyMove(
       strategy: 'guardrail_pv1',
       rationale: 'Sharp Rank 8 sprint race active: locked strictly onto PV #1.',
     };
+  }
+
+  // Disable early-ply randomization whenever PV #1 advances King's rank or reduces shortestSafeKingPath
+  const pv1Uci = pv1.uciLine[0];
+  if (pv1Uci.length >= 4) {
+    const fromIdx = squareToIdx(pv1Uci.slice(0, 2) as Parameters<typeof squareToIdx>[0]);
+    const toIdx = squareToIdx(pv1Uci.slice(2, 4) as Parameters<typeof squareToIdx>[0]);
+    const movedAbs = Math.abs(state.board[fromIdx]);
+    if (movedAbs === WK && (toIdx >> 3) > (fromIdx >> 3)) {
+      return {
+        selectedPv: pv1,
+        strategy: 'guardrail_pv1',
+        rationale: 'King advances rank: randomization disabled, locked onto PV #1.',
+      };
+    }
+
+    // Check if PV #1 strictly reduces shortestSafeKingPath
+    const nextBoard = new Int8Array(state.board);
+    nextBoard[toIdx] = nextBoard[fromIdx];
+    nextBoard[fromIdx] = 0;
+    const postPath = computeShortestSafeKingPath(nextBoard, userColor);
+    if (postPath.safeSteps < userSafeSteps) {
+      return {
+        selectedPv: pv1,
+        strategy: 'guardrail_pv1',
+        rationale: 'Reduces King safe path to Rank 8: locked strictly onto PV #1.',
+      };
+    }
   }
 
   const pv1Eval = pv1.evalCpForUser;

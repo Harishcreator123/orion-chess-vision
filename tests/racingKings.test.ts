@@ -151,7 +151,7 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     });
     expect(out1.bestMove).not.toBeNull();
     expect(out1.bestMove!.to.endsWith('8')).toBe(true);
-    expect(out1.evalCpForUser).toBeGreaterThan(RACING_KINGS_WIN_SCORE - 10);
+    expect(out1.evalCpForUser).toBeGreaterThan(RACING_KINGS_WIN_SCORE - 500);
 
     // 2. White King is on g7, Black King is on b7 (so Kg8 allows Kb8 Equalizer Draw!),
     //    AND White has a Rook on h1 that can play Rh1-h8? Wait: Rh8 attacks b8 (Wait: does Rh8 give check to kb7? No! Rh8 attacks Rank 8 horizontally, NOT b7!)
@@ -165,7 +165,7 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     });
     expect(out2.bestMove).not.toBeNull();
     expect(out2.bestMove!.uci).toBe('h1h8'); // Blocks Rank 8 to win instead of drawing with Kg8!
-    expect(out2.evalCpForUser).toBeGreaterThan(RACING_KINGS_WIN_SCORE - 20);
+    expect(out2.evalCpForUser).toBeGreaterThan(RACING_KINGS_WIN_SCORE - 500);
 
     // 3. White IS already on Rank 8 (`whiteOnEighth = true`), Black MUST equalize
     const eqFen = '6K1/1k6/8/8/8/8/8/8 b - - 0 1';
@@ -249,12 +249,12 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     sfClient.dispose();
   });
 
-  it('applies light early-move variety on plies 1-8 and locks #1 when race is sharp', () => {
+  it('applies light early-move variety only on non-King setup moves and locks #1 on King advances or sharp races', () => {
     const state = parseRacingKingsFen(RACING_KINGS_INITIAL_FEN);
-    const pvLines: EnginePvLine[] = [
-      { multipv: 1, depth: 6, evalCpForUser: 24, mateInForUser: null, sanLine: ['Kg3'], uciLine: ['h2g3'] },
-      { multipv: 2, depth: 6, evalCpForUser: 14, mateInForUser: null, sanLine: ['Nf3'], uciLine: ['e2f3'] },
-      { multipv: 3, depth: 6, evalCpForUser: 6, mateInForUser: null, sanLine: ['Bf4'], uciLine: ['f2f4'] },
+    const setupPvLines: EnginePvLine[] = [
+      { multipv: 1, depth: 6, evalCpForUser: 24, mateInForUser: null, sanLine: ['Nf3'], uciLine: ['e2f3'] },
+      { multipv: 2, depth: 6, evalCpForUser: 14, mateInForUser: null, sanLine: ['Bf4'], uciLine: ['f2f4'] },
+      { multipv: 3, depth: 6, evalCpForUser: 6, mateInForUser: null, sanLine: ['Nc3'], uciLine: ['e1c2'] },
     ];
 
     const calmBreakdown = {
@@ -271,7 +271,7 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     };
 
     const varied = selectRacingKingsOpeningVarietyMove(
-      pvLines,
+      setupPvLines,
       state,
       2,
       'w',
@@ -282,9 +282,26 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
     expect(varied?.selectedPv.multipv).toBe(2);
     expect(varied?.strategy).toBe('opening_irregular');
 
+    // Disables randomization whenever PV #1 advances King rank or reduces shortestSafeKingPath
+    const kingAdvancePvs: EnginePvLine[] = [
+      { multipv: 1, depth: 6, evalCpForUser: 45, mateInForUser: null, sanLine: ['Kg3'], uciLine: ['h2g3'] },
+      { multipv: 2, depth: 6, evalCpForUser: 35, mateInForUser: null, sanLine: ['Nf3'], uciLine: ['e2f3'] },
+    ];
+    const kingSprintPick = selectRacingKingsOpeningVarietyMove(
+      kingAdvancePvs,
+      state,
+      2,
+      'w',
+      'humanized',
+      calmBreakdown,
+      () => 0.1
+    );
+    expect(kingSprintPick?.selectedPv.multipv).toBe(1);
+    expect(kingSprintPick?.strategy).toBe('guardrail_pv1');
+
     // Sharp race (userSafeSteps <= 3) must lock onto PV #1 even at early ply
     const sharpPick = selectRacingKingsOpeningVarietyMove(
-      pvLines,
+      setupPvLines,
       state,
       2,
       'w',
@@ -297,7 +314,7 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
 
     // Ply 9+ must lock onto PV #1
     const latePick = selectRacingKingsOpeningVarietyMove(
-      pvLines,
+      setupPvLines,
       state,
       8,
       'w',
@@ -306,6 +323,28 @@ describe('Fast Blitz Racing Kings Engine & BFS Pathfinding', () => {
       () => 0.1
     );
     expect(latePick?.selectedPv.multipv).toBe(1);
+  });
+
+  it('prioritizes advancing a protected King toward Rank 8 in fewer moves instead of capturing peripheral pieces', () => {
+    const searcher = new RacingKingsSearcher();
+
+    // White King on e5 protected/escorted by Re4 & Qd4 (which guard d6/e6/f6),
+    // Black has an undefended peripheral Knight on a1 that White Qd4 could capture (Qd4xa1),
+    // and Black King is far back on a2. White MUST advance the King upward toward Rank 8
+    // rather than stalling to capture the peripheral Knight on a1!
+    const sprintFen = '8/8/8/4K3/3QR3/8/k7/n7 w - - 0 1';
+    const out = searcher.search(sprintFen, {
+      userColor: 'w',
+      softBudgetMs: 700,
+      hardCapMs: 1000,
+      playstyleMode: 'pure',
+    });
+
+    expect(out.bestMove).not.toBeNull();
+    expect(out.bestMove!.uci).not.toBe('d4a1');
+    // Must advance White King up to Rank 6
+    expect(out.bestMove!.from).toBe('e5');
+    expect(out.bestMove!.to[1]).toBe('6');
   });
 });
 
@@ -355,31 +394,44 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
     );
   });
 
-  it('prioritizes bold authoritative English voices like Microsoft David and Google UK English Male', () => {
+  it('prioritizes British English (en-GB) voices like Google UK English Male and Microsoft George over en-US voices', () => {
     const mockVoices = [
       { name: 'Google français', lang: 'fr-FR' },
-      { name: 'Microsoft Zira - English (United States)', lang: 'en-US' },
-      { name: 'Google UK English Male', lang: 'en-GB' },
       { name: 'Microsoft David - English (United States)', lang: 'en-US' },
+      { name: 'Microsoft Zira - English (United States)', lang: 'en-US' },
+      { name: 'Microsoft George - English (United Kingdom)', lang: 'en-GB' },
+      { name: 'Google UK English Male', lang: 'en-GB' },
     ] as unknown as SpeechSynthesisVoice[];
 
-    expect(selectCommandingVoice(mockVoices)?.name).toContain('Microsoft David');
+    expect(selectCommandingVoice(mockVoices)?.name).toBe('Google UK English Male');
 
-    const withoutDavid = mockVoices.filter((v) => !v.name.includes('David'));
-    expect(selectCommandingVoice(withoutDavid)?.name).toBe('Google UK English Male');
+    const withoutGoogleUk = mockVoices.filter((v) => !v.name.includes('Google UK'));
+    expect(selectCommandingVoice(withoutGoogleUk)?.name).toContain('Microsoft George');
+    expect(selectCommandingVoice(withoutGoogleUk)?.lang).toBe('en-GB');
+
+    const onlyGenericUk = [
+      { name: 'Microsoft David - English (United States)', lang: 'en-US' },
+      { name: 'British Neutral Voice', lang: 'en-GB' },
+    ] as unknown as SpeechSynthesisVoice[];
+    expect(selectCommandingVoice(onlyGenericUk)?.lang).toBe('en-GB');
   });
 
-  it('cancels prior speech and speaks bold commanding utterance (volume 1.0, pitch 0.88, rate 1.05)', () => {
+  it('cancels prior speech and speaks bold British English utterance (en-GB, volume 1.0, pitch 0.90, rate 1.06)', () => {
     const calls: string[] = [];
     const spokenUtterances: Array<{
       text: string;
+      lang: string;
       volume: number;
       pitch: number;
       rate: number;
       voice: unknown;
     }> = [];
 
-    const davidVoice = {
+    const ukVoice = {
+      name: 'Google UK English Male',
+      lang: 'en-GB',
+    };
+    const usVoice = {
       name: 'Microsoft David - English (United States)',
       lang: 'en-US',
     };
@@ -404,7 +456,7 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
       speechSynthesis: {
         paused: false,
         speaking: false,
-        getVoices: () => [davidVoice],
+        getVoices: () => [usVoice, ukVoice],
         cancel: () => {
           calls.push('cancel');
         },
@@ -415,6 +467,7 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
           calls.push('speak');
           spokenUtterances.push({
             text: u.text,
+            lang: u.lang,
             volume: u.volume,
             pitch: u.pitch,
             rate: u.rate,
@@ -431,10 +484,11 @@ describe('Voice Move Announcer Formatting & Voice Selection', () => {
       expect(spokenUtterances).toHaveLength(1);
       expect(spokenUtterances[0]).toMatchObject({
         text: 'Knight takes F 3',
+        lang: 'en-GB',
         volume: 1.0,
-        pitch: 0.88,
-        rate: 1.05,
-        voice: davidVoice,
+        pitch: 0.90,
+        rate: 1.06,
+        voice: ukVoice,
       });
 
       // Strict turn guard: never speak when turn !== userColor

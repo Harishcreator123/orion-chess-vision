@@ -19,11 +19,12 @@ const PIECE_WORDS: Record<string, string> = {
 };
 
 const PREFERRED_VOICE_PATTERNS: ReadonlyArray<(v: SpeechSynthesisVoice) => boolean> = [
-  (v) => /microsoft david/i.test(v.name),
   (v) => /google uk english male/i.test(v.name),
-  (v) => /microsoft mark|microsoft george|daniel|alex/i.test(v.name) && /^en/i.test(v.lang),
-  (v) => /\bmale\b/i.test(v.name) && /^en/i.test(v.lang),
-  (v) => /^en-US$/i.test(v.lang) || /^en-GB$/i.test(v.lang),
+  (v) =>
+    /(microsoft george|microsoft ryan|\bdaniel\b|\barthur\b)/i.test(v.name) &&
+    (v.lang.toLowerCase().startsWith('en-gb') || /uk english/i.test(v.name)),
+  (v) => /\bmale\b/i.test(v.name) && v.lang.toLowerCase().startsWith('en-gb'),
+  (v) => v.lang.toLowerCase().startsWith('en-gb') || /uk english/i.test(v.name),
   (v) => /^en/i.test(v.lang),
 ];
 
@@ -223,14 +224,12 @@ export function announceChessMove(
     const chosenVoice = selectCommandingVoice(synth.getVoices());
     if (chosenVoice) {
       utterance.voice = chosenVoice;
-      utterance.lang = chosenVoice.lang || 'en-US';
-    } else {
-      utterance.lang = 'en-US';
     }
+    utterance.lang = 'en-GB';
 
     utterance.volume = 1.0;
-    utterance.pitch = 0.88;
-    utterance.rate = 1.05;
+    utterance.pitch = 0.90;
+    utterance.rate = 1.06;
 
     synth.speak(utterance);
     audioUnlocked = true;
